@@ -18,6 +18,10 @@ use std::time::Duration;
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// Response body. Exploit verification needs to observe proof
+    /// content (e.g. a marker file read); existing callers only used
+    /// status+headers, so exposing it changes nothing for them.
+    pub body: String,
 }
 
 pub fn get(host: &str, port: u16, path: &str, timeout: Duration) -> Result<HttpResponse, String> {
@@ -62,5 +66,6 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
         }
     }
 
-    Ok(HttpResponse { status, headers })
+    let body = text[header_end..].trim_start_matches("\r\n").to_string();
+    Ok(HttpResponse { status, headers, body })
 }

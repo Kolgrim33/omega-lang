@@ -9,6 +9,7 @@ use crate::cve;
 use crate::dbcheck;
 use crate::dnschecks;
 use crate::export;
+use crate::exploits;
 use crate::ip::{format_ipv4, Cidr};
 use crate::parallel::parallel_map;
 use crate::report;
@@ -34,6 +35,9 @@ pub struct Interpreter {
     hosts: Vec<Host>,
     domain_findings: Vec<(String, Vec<String>)>,
     audit: Option<audit::AuditLog>,
+    /// Hosts confirmed vulnerable per module id, populated by `verify`
+    /// and consumed by `exploit` (which refuses unverified hosts).
+    verified: std::collections::HashMap<String, Vec<String>>,
 }
 
 const DEFAULT_WEB_PORTS: &[u16] = &[80, 8080, 8000, 8888, 443, 8443];
@@ -47,6 +51,7 @@ impl Interpreter {
             hosts: Vec::new(),
             domain_findings: Vec::new(),
             audit: None,
+            verified: std::collections::HashMap::new(),
         }
     }
     pub fn run(&mut self, program: &Program) -> Result<(), String> {
@@ -91,6 +96,11 @@ impl Interpreter {
             Stmt::ScanDatabases => ("scan_databases".to_string(), String::new()),
             Stmt::ForEachHost { .. } => ("for_each_host".to_string(), String::new()),
             Stmt::If { condition, .. } => ("if".to_string(), format!("{:?}", condition)),
+            Stmt::Verify { module } => ("verify".to_string(), module.clone()),
+            Stmt::Try { .. } => ("try".to_string(), String::new()),
+            Stmt::Exploit { module, options } => {
+                ("exploit".to_string(), format!("{} {:?}", module, options))
+            }
         }
     }
 
@@ -149,6 +159,9 @@ impl Interpreter {
             Stmt::Timing(profile) => crate::parallel::set_timing(profile),
             Stmt::ForEachHost { body } => self.exec_for_each_host(body),
             Stmt::If { condition, body } => self.exec_if(condition, body),
+            Stmt::Verify { module } => self.exec_verify(module),
+            Stmt::Try { body, rescue } => self.exec_try(body, rescue.as_deref()),
+            Stmt::Exploit { module, options } => self.exec_exploit(module, options),
         };
 
         if let Some(log) = &mut self.audit {
@@ -663,6 +676,212 @@ impl Interpreter {
                 if let Some(host) = self.hosts.iter_mut().find(|h| h.ip == ip) {
                     host.findings.push(f);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-destructive verification: for each host with an affected
+    /// port, run the module's harmless probe. Hosts that pass are
+    /// remembered per module; `exploit` refuses to touch any host that
+    /// didn't pass here. Every per-host result goes to the audit log.
+    fn exec_verify(&mut self, module_id: &str) -> Result<(), String> {
+        let module = exploits::find(module_id)
+            .ok_or_else(|| format!("verify: unknown exploit module '{}'", module_id))?;
+        if self.hosts.is_empty() {
+            return Err("verify: no discovered hosts (run 'discover hosts' first)".to_string());
+        }
+        println!(
+            "verifying {} ({}) — {}...",
+            module.id, module.cve, module.verify.description
+        );
+
+        let mut confirmed: Vec<String> = Vec::new();
+        for host in &self.hosts {
+            let ip_num = crate::ip::parse_ipv4(&host.ip).unwrap_or(0);
+            if !self.in_scope(ip_num) {
+                eprintln!("ERROR: target {} is outside authorized scope.", host.ip);
+                continue;
+            }
+            let ports: Vec<u16> = host
+                .open_ports
+                .iter()
+                .copied()
+                .filter(|p| module.affected_ports.contains(p))
+                .collect();
+            if ports.is_empty() {
+                println!("  {}: no affected port open — skipped", host.ip);
+                continue;
+            }
+            let banner = host
+                .services
+                .iter()
+                .find(|(p, _)| module.affected_ports.contains(p))
+                .map(|(_, b)| b.clone());
+            let result = exploits::verify_host(module, &host.ip, ports[0], banner.as_deref());
+            match result {
+                Ok(true) => {
+                    println!("  {}:{}: VULNERABLE (verified)", host.ip, ports[0]);
+                    if let Some(log) = &mut self.audit {
+                        log.write_host_entry("verify", &host.ip, module.id, "vulnerable (verified)");
+                    }
+                    confirmed.push(host.ip.clone());
+                }
+                Ok(false) => println!("  {}:{}: not vulnerable", host.ip, ports[0]),
+                Err(e) => println!("  {}: verify error: {}", host.ip, e),
+            }
+        }
+
+        println!("  {} host(s) verified vulnerable", confirmed.len());
+        self.verified.insert(module.id.to_string(), confirmed);
+        Ok(())
+    }
+
+    /// Active exploitation, constrained to the module's SafeAction
+    /// (currently proof-only file reads — no payloads exist in this
+    /// language). Enforced here, not in modules: explicit authorized
+    /// scope, `safety verified_only`, a declared proof, and a prior
+    /// passing `verify` for every host touched. Per-host audit entries
+    /// record proof and cleanup outcomes.
+    fn exec_exploit(&mut self, module_id: &str, options: &crate::ast::ExploitOptions) -> Result<(), String> {
+        let module = exploits::find(module_id)
+            .ok_or_else(|| format!("exploit: unknown exploit module '{}'", module_id))?;
+        if self.authorized_scope.is_none() {
+            return Err(
+                "exploit: authorized_scope must be declared before exploitation".to_string(),
+            );
+        }
+        match options.safety.as_deref() {
+            Some("verified_only") => {}
+            Some(other) => {
+                return Err(format!(
+                    "exploit: unsupported safety profile '{}' — Omega only implements 'verified_only'",
+                    other
+                ))
+            }
+            None => {
+                return Err(
+                    "exploit: missing 'safety verified_only' in the exploit block — refusing to run"
+                        .to_string(),
+                )
+            }
+        }
+        let marker = match options.proof_read.as_deref() {
+            Some(path) => path,
+            None => {
+                return Err(
+                    "exploit: missing 'proof read \"<path>\"' — every exploit must declare its proof"
+                        .to_string(),
+                )
+            }
+        };
+        let verified: Vec<String> = self.verified.get(module.id).cloned().unwrap_or_default();
+        if verified.is_empty() {
+            return Err(format!(
+                "exploit: no hosts passed 'verify \"{}\" on hosts' — refusing to exploit unverified hosts",
+                module.id
+            ));
+        }
+        if self.hosts.is_empty() {
+            return Err("exploit: no discovered hosts (run 'discover hosts' first)".to_string());
+        }
+
+        println!(
+            "exploiting {} ({}) — proof-only action, {} verified host(s)...",
+            module.id,
+            module.cve,
+            verified.len()
+        );
+        let scope = self.authorized_scope;
+        let mut exploited = 0usize;
+        for idx in 0..self.hosts.len() {
+            if !verified.contains(&self.hosts[idx].ip) {
+                continue;
+            }
+            let ip = self.hosts[idx].ip.clone();
+            let ip_num = crate::ip::parse_ipv4(&ip).unwrap_or(0);
+            if !in_scope(scope, ip_num) {
+                eprintln!("ERROR: target {} is outside authorized scope.", ip);
+                continue;
+            }
+            let port = match self.hosts[idx]
+                .open_ports
+                .iter()
+                .copied()
+                .find(|p| module.affected_ports.contains(p))
+            {
+                Some(p) => p,
+                None => continue,
+            };
+
+            let outcome = exploits::exploit_host(module, &ip, port, marker);
+            match &outcome {
+                Ok(proof) => {
+                    println!("  {}:{}: proof: {}", ip, port, proof);
+                    self.hosts[idx].findings.push(format!(
+                        "{} ({}) exploited with proof-only action: {}",
+                        module.id, module.cve, proof
+                    ));
+                    if let Some(log) = &mut self.audit {
+                        log.write_host_entry("exploit", &ip, module.id, &format!("proof: {}", proof));
+                    }
+                }
+                Err(e) => {
+                    println!("  {}:{}: exploit failed: {}", ip, port, e);
+                    if let Some(log) = &mut self.audit {
+                        log.write_host_entry("exploit", &ip, module.id, &format!("error: {}", e));
+                    }
+                }
+            }
+
+            if options.cleanup {
+                let cleanup_outcome = exploits::cleanup_host(module, &ip, port);
+                match &cleanup_outcome {
+                    Ok(note) => println!("  {}: cleanup: {}", ip, note),
+                    Err(e) => eprintln!("  {}: cleanup FAILED: {}", ip, e),
+                }
+                if let Some(log) = &mut self.audit {
+                    let result = match &cleanup_outcome {
+                        Ok(note) => note.clone(),
+                        Err(e) => format!("error: {}", e),
+                    };
+                    log.write_host_entry("exploit_cleanup", &ip, module.id, &result);
+                }
+            } else if module.cleanup_required {
+                eprintln!(
+                    "  {}: WARNING: {} changes target state and 'cleanup' was not requested",
+                    ip, module.id
+                );
+            }
+
+            if outcome.is_ok() {
+                exploited += 1;
+            }
+        }
+        println!(
+            "  {} host(s) exploited with proof-only action (no payload delivered)",
+            exploited
+        );
+        Ok(())
+    }
+
+    /// Exception handling: run the body; if any statement errors, print
+    /// and audit the error, then run the rescue block (if present)
+    /// instead of aborting the whole script. Deliberately no error
+    /// variable binding — same narrow-conditions philosophy as `if`.
+    fn exec_try(&mut self, body: &[Stmt], rescue: Option<&[Stmt]>) -> Result<(), String> {
+        for stmt in body {
+            if let Err(e) = self.exec(stmt) {
+                eprintln!("caught error in try block: {} — continuing", e);
+                if let Some(log) = &mut self.audit {
+                    log.write_entry("try", "catch", &format!("caught error: {}", e));
+                }
+                if let Some(handler) = rescue {
+                    for inner in handler {
+                        self.exec(inner)?;
+                    }
+                }
+                return Ok(());
             }
         }
         Ok(())

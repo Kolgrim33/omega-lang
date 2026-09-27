@@ -29,6 +29,27 @@ impl AuditLog {
         Ok(AuditLog { file })
     }
 
+    /// Per-host variant of write_entry — used by verify/exploit, where
+    /// the accountability record must name the specific host, not just
+    /// the statement that ran.
+    pub fn write_host_entry(&mut self, action: &str, host: &str, detail: &str, outcome: &str) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = format!(
+            "{{\"timestamp\": {}, \"action\": \"{}\", \"host\": \"{}\", \"detail\": \"{}\", \"outcome\": \"{}\"}}\n",
+            ts,
+            json_escape(action),
+            json_escape(host),
+            json_escape(detail),
+            json_escape(outcome)
+        );
+        let _ = self.file.write_all(line.as_bytes());
+        let _ = self.file.flush();
+    }
+
+
     pub fn write_entry(&mut self, action: &str, detail: &str, outcome: &str) {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)

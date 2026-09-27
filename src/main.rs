@@ -8,6 +8,7 @@ mod audit;
 mod dns;
 mod dnschecks;
 mod export;
+mod exploits;
 mod http;
 mod interpreter;
 mod ip;
@@ -119,6 +120,42 @@ mod tests {
         let tokens = Lexer::new(src).tokenize().unwrap();
         let program = Parser::new(tokens).parse_program().unwrap();
         assert_eq!(program.len(), 3);
+    }
+
+    #[test]
+    fn parses_verify_and_exploit() {
+        let src = "authorized_scope 192.168.1.0/24\ntarget 192.168.1.1\nverify \"CVE-2021-41773\" on hosts\nexploit \"CVE-2021-41773\" on hosts {\n    safety verified_only\n    proof read \"/etc/hostname\"\n    cleanup\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let program = Parser::new(tokens).parse_program().unwrap();
+        assert_eq!(program.len(), 4);
+        match &program[2] {
+            ast::Stmt::Verify { module } => assert_eq!(module, "CVE-2021-41773"),
+            other => panic!("expected Verify, got {:?}", other),
+        }
+        match &program[3] {
+            ast::Stmt::Exploit { module, options } => {
+                assert_eq!(module, "CVE-2021-41773");
+                assert_eq!(options.safety.as_deref(), Some("verified_only"));
+                assert_eq!(options.proof_read.as_deref(), Some("/etc/hostname"));
+                assert!(options.cleanup);
+            }
+            other => panic!("expected Exploit, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_try_rescue() {
+        let src = "target 192.168.1.1\ntry {\n    scan ports\n}\nrescue {\n    report\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let program = Parser::new(tokens).parse_program().unwrap();
+        assert_eq!(program.len(), 2);
+        match &program[1] {
+            ast::Stmt::Try { body, rescue } => {
+                assert_eq!(body.len(), 1);
+                assert_eq!(rescue.as_ref().map(|r| r.len()), Some(1));
+            }
+            other => panic!("expected Try, got {:?}", other),
+        }
     }
 
     #[test]

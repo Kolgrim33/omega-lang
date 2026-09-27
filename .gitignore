@@ -5,3 +5,4 @@ findings.html
 web_findings.json
 *.targets.txt
 *.targets.csv
+exploit_audit.jsonl

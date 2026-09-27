@@ -1,4 +1,4 @@
-use crate::ast::{Condition, DnsScanOptions, ExportDestination, ExportFormat, Program, ReportDestination, ReportFormat, ScanOptions, Stmt, TlsScanOptions, WebScanOptions};
+use crate::ast::{Condition, DnsScanOptions, ExploitOptions, ExportDestination, ExportFormat, Program, ReportDestination, ReportFormat, ScanOptions, Stmt, TlsScanOptions, WebScanOptions};
 use crate::lexer::Token;
 
 pub struct Parser {
@@ -112,6 +112,29 @@ impl Parser {
                     return Err(format!("unsupported export format for '{}': expected .txt or .csv", path));
                 };
                 Ok(Stmt::ExportHosts { destination: ExportDestination { path, format } })
+            }
+            "try" => {
+                let body = self.parse_block()?;
+                self.skip_newlines();
+                let rescue = if self.match_word("rescue") {
+                    Some(self.parse_block()?)
+                } else {
+                    None
+                };
+                Ok(Stmt::Try { body, rescue })
+            }
+            "verify" => {
+                let module = self.expect_string("an exploit module id or CVE in quotes, e.g. \"CVE-2021-41773\"")?;
+                self.expect_exact_word("on")?;
+                self.expect_exact_word("hosts")?;
+                Ok(Stmt::Verify { module })
+            }
+            "exploit" => {
+                let module = self.expect_string("an exploit module id or CVE in quotes, e.g. \"CVE-2021-41773\"")?;
+                self.expect_exact_word("on")?;
+                self.expect_exact_word("hosts")?;
+                let options = self.parse_exploit_block()?;
+                Ok(Stmt::Exploit { module, options })
             }
             "identify" => {
                 self.expect_exact_word("services")?;
@@ -247,6 +270,31 @@ impl Parser {
         self.expect(&Token::RBrace)?;
         Ok(opts)
     }
+    fn parse_exploit_block(&mut self) -> Result<ExploitOptions, String> {
+        self.expect(&Token::LBrace)?;
+        self.skip_newlines();
+        let mut opts = ExploitOptions::default();
+        while !self.check(&Token::RBrace) {
+            let key = self.expect_word("an exploit option (safety, proof, cleanup)")?;
+            match key.as_str() {
+                "safety" => {
+                    let profile = self.expect_word("a safety profile (verified_only)")?;
+                    opts.safety = Some(profile);
+                }
+                "proof" => {
+                    self.expect_exact_word("read")?;
+                    let path = self.expect_string("a marker file path in quotes, e.g. \"/etc/hostname\"")?;
+                    opts.proof_read = Some(path);
+                }
+                "cleanup" => opts.cleanup = true,
+                other => return Err(format!("unknown exploit option '{}'", other)),
+            }
+            self.skip_newlines();
+        }
+        self.expect(&Token::RBrace)?;
+        Ok(opts)
+    }
+
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect(&Token::LBrace)?;
         self.skip_newlines();

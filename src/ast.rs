@@ -20,6 +20,21 @@ pub enum Stmt {
     Timing(String),
     ForEachHost { body: Vec<Stmt> },
     If { condition: Condition, body: Vec<Stmt> },
+    Verify { module: String },
+    Try { body: Vec<Stmt>, rescue: Option<Vec<Stmt>> },
+    Exploit { module: String, options: ExploitOptions },
+}
+
+/// Guardrails for `exploit`. `safety verified_only` is currently the
+/// only profile: exploit refuses to touch any host that didn't pass
+/// `verify`. `proof read "<path>"` declares the marker file the exploit
+/// will read as proof; the interpreter refuses to run without it.
+/// `cleanup` requests the module's cleanup step and is audited.
+#[derive(Debug, Clone, Default)]
+pub struct ExploitOptions {
+    pub safety: Option<String>,
+    pub proof_read: Option<String>,
+    pub cleanup: bool,
 }
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
