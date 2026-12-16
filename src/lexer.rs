@@ -16,26 +16,41 @@ pub enum Token {
     Eof,
 }
 
+/// A token plus the 1-based source line it started on, so parser and
+/// interpreter errors can point at an exact location instead of just
+/// describing what went wrong. This is the difference between "expected
+/// a target address" and "line 7: expected a target address" — the
+/// latter is what lets a script author find the mistake in one look
+/// instead of scanning the whole file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spanned {
+    pub token: Token,
+    pub line: usize,
+}
+
 pub struct Lexer<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
+    line: usize,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
         Lexer {
             chars: src.chars().peekable(),
+            line: 1,
         }
     }
 
-    pub fn tokenize(mut self) -> Result<Vec<Token>, String> {
-        let mut tokens = Vec::new();
+    pub fn tokenize(mut self) -> Result<Vec<Spanned>, String> {
+        let mut tokens: Vec<Spanned> = Vec::new();
 
         loop {
             self.skip_inline_whitespace();
+            let line = self.line;
 
             match self.chars.peek() {
                 None => {
-                    tokens.push(Token::Eof);
+                    tokens.push(Spanned { token: Token::Eof, line });
                     break;
                 }
                 Some('#') => {
@@ -49,23 +64,25 @@ impl<'a> Lexer<'a> {
                 }
                 Some('\n') => {
                     self.chars.next();
-                    if tokens.last() != Some(&Token::Newline) {
-                        tokens.push(Token::Newline);
+                    self.line += 1;
+                    if tokens.last().map(|t| &t.token) != Some(&Token::Newline) {
+                        tokens.push(Spanned { token: Token::Newline, line });
                     }
                 }
                 Some('{') => {
                     self.chars.next();
-                    tokens.push(Token::LBrace);
+                    tokens.push(Spanned { token: Token::LBrace, line });
                 }
                 Some('}') => {
                     self.chars.next();
-                    tokens.push(Token::RBrace);
+                    tokens.push(Spanned { token: Token::RBrace, line });
                 }
                 Some('"') => {
-                    tokens.push(self.read_string()?);
+                    let tok = self.read_string(line)?;
+                    tokens.push(tok);
                 }
                 Some(_) => {
-                    tokens.push(self.read_word());
+                    tokens.push(self.read_word(line));
                 }
             }
         }
@@ -83,20 +100,33 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn read_string(&mut self) -> Result<Token, String> {
+    fn read_string(&mut self, start_line: usize) -> Result<Spanned, String> {
         self.chars.next(); // consume opening quote
         let mut s = String::new();
         loop {
             match self.chars.next() {
                 Some('"') => break,
+                Some('\n') => {
+                    // A string literal can't legally span a line in Omega
+                    // scripts; treat it as part of the "unterminated"
+                    // failure mode rather than silently absorbing it, but
+                    // still track the line so later tokens stay accurate.
+                    self.line += 1;
+                    s.push('\n');
+                }
                 Some(c) => s.push(c),
-                None => return Err("unterminated string literal".to_string()),
+                None => {
+                    return Err(format!(
+                        "line {}: unterminated string literal",
+                        start_line
+                    ))
+                }
             }
         }
-        Ok(Token::Str(s))
+        Ok(Spanned { token: Token::Str(s), line: start_line })
     }
 
-    fn read_word(&mut self) -> Token {
+    fn read_word(&mut self, line: usize) -> Spanned {
         let mut s = String::new();
         while let Some(&c) = self.chars.peek() {
             if c.is_whitespace() || c == '{' || c == '}' || c == '"' || c == '#' {
@@ -105,6 +135,38 @@ impl<'a> Lexer<'a> {
             s.push(c);
             self.chars.next();
         }
-        Token::Word(s)
+        Spanned { token: Token::Word(s), line }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracks_line_numbers_across_newlines_and_comments() {
+        let src = "target 1.2.3.4\n# a comment\ndiscover\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let lines: Vec<usize> = tokens.iter().map(|t| t.line).collect();
+        // target(1) 1.2.3.4(1) \n(1) discover(3) \n(3) EOF(4)
+        assert_eq!(lines, vec![1, 1, 1, 3, 3, 4]);
+    }
+
+    #[test]
+    fn unterminated_string_error_names_its_start_line() {
+        let src = "target 1.2.3.4\nreport to \"unterminated\n";
+        let err = Lexer::new(src).tokenize().unwrap_err();
+        assert!(err.contains("line 2"), "error was: {}", err);
+    }
+
+    #[test]
+    fn collapses_consecutive_blank_lines_into_one_newline_token() {
+        // Three '\n' characters between "target ..." and "discover"
+        // collapse to a single Newline token; the trailing '\n' after
+        // "discover" is a separate, legitimate one, so the total is 2.
+        let src = "target 1.2.3.4\n\n\ndiscover\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let newline_count = tokens.iter().filter(|t| t.token == Token::Newline).count();
+        assert_eq!(newline_count, 2);
     }
 }

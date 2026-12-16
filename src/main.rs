@@ -69,8 +69,8 @@ mod tests {
     fn lexes_basic_script() {
         let src = "target 192.168.1.1\ndiscover hosts\nscan ports\nreport\n";
         let tokens = Lexer::new(src).tokenize().unwrap();
-        assert!(tokens.contains(&lexer::Token::Word("target".to_string())));
-        assert!(tokens.contains(&lexer::Token::Word("192.168.1.1".to_string())));
+        assert!(tokens.iter().any(|t| t.token == lexer::Token::Word("target".to_string())));
+        assert!(tokens.iter().any(|t| t.token == lexer::Token::Word("192.168.1.1".to_string())));
     }
 
     #[test]

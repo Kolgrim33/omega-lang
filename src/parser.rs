@@ -1,13 +1,13 @@
 use crate::ast::{Condition, DnsScanOptions, ExploitOptions, ExportDestination, ExportFormat, Program, ReportDestination, ReportFormat, ScanOptions, Stmt, TlsScanOptions, WebScanOptions};
-use crate::lexer::Token;
+use crate::lexer::{Spanned, Token};
 
 pub struct Parser {
-    tokens: Vec<Token>,
+    tokens: Vec<Spanned>,
     pos: usize,
 }
 
 impl Parser {
-    pub fn new(tokens: Vec<Token>) -> Self {
+    pub fn new(tokens: Vec<Spanned>) -> Self {
         Parser { tokens, pos: 0 }
     }
 
@@ -22,6 +22,7 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        let line = self.current_line();
         let keyword = self.expect_word("a statement keyword (target, discover, scan, identify, report, authorized_scope, assessment)")?;
 
         match keyword.as_str() {
@@ -70,6 +71,7 @@ impl Parser {
                     "network" => Ok(Stmt::ScanNetwork),
                     "ptr" => Ok(Stmt::ScanPtr),
                     "creds" => Ok(Stmt::ScanCreds),
+                    "databases" => Ok(Stmt::ScanDatabases),
                     "tls" => {
                         let options = if self.check(&Token::LBrace) {
                             self.parse_tls_block()?
@@ -78,7 +80,7 @@ impl Parser {
                         };
                         Ok(Stmt::ScanTls { options })
                     }
-                    other => Err(format!("expected 'ports', 'web', 'dns', 'network', 'creds', or 'tls' after 'scan', found '{}'", other)),
+                    other => Err(self.err_at(line, format!("expected 'ports', 'web', 'dns', 'network', 'creds', 'databases', or 'tls' after 'scan', found '{}'", other))),
                 }
             }
             "audit_log" => {
@@ -109,7 +111,7 @@ impl Parser {
                 } else if path.ends_with(".csv") {
                     ExportFormat::Csv
                 } else {
-                    return Err(format!("unsupported export format for '{}': expected .txt or .csv", path));
+                    return Err(self.err_at(line, format!("unsupported export format for '{}': expected .txt or .csv", path)));
                 };
                 Ok(Stmt::ExportHosts { destination: ExportDestination { path, format } })
             }
@@ -148,7 +150,7 @@ impl Parser {
                     } else if path.ends_with(".html") || path.ends_with(".htm") {
                         ReportFormat::Html
                     } else {
-                        return Err(format!("unsupported report format for '{}': expected .json or .html", path));
+                        return Err(self.err_at(line, format!("unsupported report format for '{}': expected .json or .html", path)));
                     };
                     Ok(Stmt::Report { destination: Some(ReportDestination { path, format }) })
                 } else {
@@ -167,7 +169,7 @@ impl Parser {
                 self.expect(&Token::RBrace)?;
                 Ok(Stmt::Assessment { name, body })
             }
-            other => Err(format!("unknown statement '{}'", other)),
+            other => Err(self.err_at(line, format!("unknown statement '{}'", other))),
         }
     }
 
@@ -177,7 +179,8 @@ impl Parser {
         let mut opts = ScanOptions::default();
 
         while !self.check(&Token::RBrace) {
-            let key = self.expect_word("a scan option (ports, services, timeout, os_detect, nse_scripts)")?;
+            let line = self.current_line();
+            let key = self.expect_word("a scan option (ports, services, timeout, os_detect, nse_scripts, cve_lookup)")?;
             match key.as_str() {
                 "ports" => {
                     let range = self.expect_word("a port range (e.g. 1-65535)")?;
@@ -193,14 +196,23 @@ impl Parser {
                     let category = self.expect_string("an NSE script category, e.g. vuln")?;
                     opts.nse_scripts = Some(category);
                 }
+                // Previously missing from the parser entirely, even
+                // though `ScanOptions::cve_lookup` existed and the
+                // interpreter checked it (interpreter.rs) and the
+                // README documented it as a `scan ports { }` flag —
+                // any script that actually wrote `cve_lookup` failed
+                // to parse with "unknown scan option 'cve_lookup'".
+                "cve_lookup" => {
+                    opts.cve_lookup = true;
+                }
                 "timeout" => {
                     let raw = self.expect_word("a timeout, e.g. 3s")?;
                     let secs = raw.trim_end_matches('s').parse::<u64>().map_err(|_| {
-                        format!("invalid timeout '{}': expected something like '3s'", raw)
+                        self.err_at(line, format!("invalid timeout '{}': expected something like '3s'", raw))
                     })?;
                     opts.timeout_secs = Some(secs);
                 }
-                other => return Err(format!("unknown scan option '{}'", other)),
+                other => return Err(self.err_at(line, format!("unknown scan option '{}'", other))),
             }
             self.skip_newlines();
         }
@@ -213,7 +225,8 @@ impl Parser {
         self.skip_newlines();
         let mut opts = WebScanOptions::default();
         while !self.check(&Token::RBrace) {
-            let key = self.expect_word("a web scan option (paths, headers, port)")?;
+            let line = self.current_line();
+            let key = self.expect_word("a web scan option (paths, headers, waf, port)")?;
             match key.as_str() {
                 "paths" => opts.paths = true,
                 "headers" => opts.headers = true,
@@ -222,10 +235,10 @@ impl Parser {
                     let raw = self.expect_word("a port number")?;
                     let port: u16 = raw
                         .parse()
-                        .map_err(|_| format!("invalid port '{}'", raw))?;
+                        .map_err(|_| self.err_at(line, format!("invalid port '{}'", raw)))?;
                     opts.port = Some(port);
                 }
-                other => return Err(format!("unknown web scan option '{}'", other)),
+                other => return Err(self.err_at(line, format!("unknown web scan option '{}'", other))),
             }
             self.skip_newlines();
         }
@@ -237,16 +250,17 @@ impl Parser {
         self.skip_newlines();
         let mut opts = TlsScanOptions::default();
         while !self.check(&Token::RBrace) {
+            let line = self.current_line();
             let key = self.expect_word("a tls scan option (port)")?;
             match key.as_str() {
                 "port" => {
                     let raw = self.expect_word("a port number")?;
                     let port: u16 = raw
                         .parse()
-                        .map_err(|_| format!("invalid port '{}'", raw))?;
+                        .map_err(|_| self.err_at(line, format!("invalid port '{}'", raw)))?;
                     opts.port = Some(port);
                 }
-                other => return Err(format!("unknown tls scan option '{}'", other)),
+                other => return Err(self.err_at(line, format!("unknown tls scan option '{}'", other))),
             }
             self.skip_newlines();
         }
@@ -258,12 +272,13 @@ impl Parser {
         self.skip_newlines();
         let mut opts = DnsScanOptions::default();
         while !self.check(&Token::RBrace) {
+            let line = self.current_line();
             let key = self.expect_word("a dns scan option (spf, dmarc, subdomains)")?;
             match key.as_str() {
                 "spf" => opts.spf = true,
                 "dmarc" => opts.dmarc = true,
                 "subdomains" => opts.subdomains = true,
-                other => return Err(format!("unknown dns scan option '{}'", other)),
+                other => return Err(self.err_at(line, format!("unknown dns scan option '{}'", other))),
             }
             self.skip_newlines();
         }
@@ -275,6 +290,7 @@ impl Parser {
         self.skip_newlines();
         let mut opts = ExploitOptions::default();
         while !self.check(&Token::RBrace) {
+            let line = self.current_line();
             let key = self.expect_word("an exploit option (safety, proof, cleanup)")?;
             match key.as_str() {
                 "safety" => {
@@ -287,7 +303,7 @@ impl Parser {
                     opts.proof_read = Some(path);
                 }
                 "cleanup" => opts.cleanup = true,
-                other => return Err(format!("unknown exploit option '{}'", other)),
+                other => return Err(self.err_at(line, format!("unknown exploit option '{}'", other))),
             }
             self.skip_newlines();
         }
@@ -307,13 +323,14 @@ impl Parser {
         Ok(body)
     }
     fn parse_condition(&mut self) -> Result<Condition, String> {
+        let line = self.current_line();
         let key = self.expect_word("a condition (port, os)")?;
         match key.as_str() {
             "port" => {
                 let raw = self.expect_word("a port number")?;
                 let port: u16 = raw
                     .parse()
-                    .map_err(|_| format!("invalid port '{}'", raw))?;
+                    .map_err(|_| self.err_at(line, format!("invalid port '{}'", raw)))?;
                 self.expect_exact_word("open")?;
                 Ok(Condition::PortOpen(port))
             }
@@ -322,21 +339,37 @@ impl Parser {
                 let text = self.expect_string("text to match in the OS string")?;
                 Ok(Condition::OsContains(text))
             }
-            other => Err(format!("unknown condition '{}'", other)),
+            other => Err(self.err_at(line, format!("unknown condition '{}'", other))),
         }
     }
     // --- token helpers ---
 
+    /// The 1-based source line of the token at the current position,
+    /// used to prefix every parse error with "line N: " so a script
+    /// author can jump straight to the mistake instead of re-reading
+    /// the whole file.
+    fn current_line(&self) -> usize {
+        self.tokens
+            .get(self.pos)
+            .or_else(|| self.tokens.last())
+            .map(|s| s.line)
+            .unwrap_or(1)
+    }
+
+    fn err_at(&self, line: usize, msg: String) -> String {
+        format!("line {}: {}", line, msg)
+    }
+
     fn at_eof(&self) -> bool {
-        matches!(self.tokens.get(self.pos), Some(Token::Eof) | None)
+        matches!(self.tokens.get(self.pos).map(|s| &s.token), Some(Token::Eof) | None)
     }
 
     fn peek(&self) -> &Token {
-        self.tokens.get(self.pos).unwrap_or(&Token::Eof)
+        self.tokens.get(self.pos).map(|s| &s.token).unwrap_or(&Token::Eof)
     }
 
     fn advance(&mut self) -> Token {
-        let t = self.tokens.get(self.pos).cloned().unwrap_or(Token::Eof);
+        let t = self.tokens.get(self.pos).map(|s| s.token.clone()).unwrap_or(Token::Eof);
         if !matches!(t, Token::Eof) {
             self.pos += 1;
         }
@@ -354,34 +387,38 @@ impl Parser {
     }
 
     fn expect(&mut self, t: &Token) -> Result<(), String> {
+        let line = self.current_line();
         if self.check(t) {
             self.advance();
             Ok(())
         } else {
-            Err(format!("expected {:?}, found {:?}", t, self.peek()))
+            Err(self.err_at(line, format!("expected {:?}, found {:?}", t, self.peek())))
         }
     }
 
     fn expect_word(&mut self, what: &str) -> Result<String, String> {
+        let line = self.current_line();
         match self.advance() {
             Token::Word(w) => Ok(w),
-            other => Err(format!("expected {}, found {:?}", what, other)),
+            other => Err(self.err_at(line, format!("expected {}, found {:?}", what, other))),
         }
     }
 
     fn expect_exact_word(&mut self, expected: &str) -> Result<(), String> {
+        let line = self.current_line();
         let w = self.expect_word(&format!("'{}'", expected))?;
         if w == expected {
             Ok(())
         } else {
-            Err(format!("expected '{}', found '{}'", expected, w))
+            Err(self.err_at(line, format!("expected '{}', found '{}'", expected, w)))
         }
     }
 
     fn expect_string(&mut self, what: &str) -> Result<String, String> {
+        let line = self.current_line();
         match self.advance() {
             Token::Str(s) => Ok(s),
-            other => Err(format!("expected {}, found {:?}", what, other)),
+            other => Err(self.err_at(line, format!("expected {}, found {:?}", what, other))),
         }
     }
 
@@ -396,5 +433,34 @@ impl Parser {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    #[test]
+    fn error_messages_are_prefixed_with_the_failing_line() {
+        let src = "target 1.2.3.4\nscan ports {\n    bogus_option\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let err = Parser::new(tokens).parse_program().unwrap_err();
+        assert!(err.starts_with("line 3:"), "error was: {}", err);
+    }
+
+    #[test]
+    fn cve_lookup_flag_parses_inside_scan_ports_block() {
+        // Regression test: cve_lookup existed in ScanOptions and the
+        // interpreter, was documented in the README, but the parser
+        // never accepted the word, so this previously failed with
+        // "unknown scan option 'cve_lookup'".
+        let src = "target 1.2.3.4\nscan ports {\n    services\n    cve_lookup\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let program = Parser::new(tokens).parse_program().unwrap();
+        match &program[1] {
+            Stmt::ScanPorts { options } => assert!(options.cve_lookup),
+            other => panic!("expected ScanPorts, got {:?}", other),
+        }
     }
 }
