@@ -19,7 +19,17 @@ pub enum Stmt {
     AuditLog(String),
     Timing(String),
     ForEachHost { body: Vec<Stmt> },
-    If { condition: Condition, body: Vec<Stmt> },
+    If {
+        condition: Expr,
+        body: Vec<Stmt>,
+        else_body: Option<Vec<Stmt>>,
+        /// Captured at parse time (same `self.current_line()` every
+        /// other statement uses) so a runtime type error from
+        /// evaluating `condition` — e.g. `>` on two strings — can still
+        /// be reported with a line number, even though `Expr` itself
+        /// carries no span. See docs/design/expression-language.md.
+        line: usize,
+    },
     Verify { module: String },
     Try { body: Vec<Stmt>, rescue: Option<Vec<Stmt>> },
     Exploit { module: String, options: ExploitOptions },
@@ -82,9 +92,59 @@ pub struct ExportDestination {
     pub path: String,
     pub format: ExportFormat,
 }
+/// The expression grammar for `if`. See
+/// docs/design/expression-language.md for the full design — in short,
+/// this replaces what used to be two hardcoded `Condition` variants
+/// with a small, closed grammar: `and`/`or`/`not` plus comparisons
+/// over a closed set of host fields. "Closed" is deliberate, the same
+/// posture `exploits.rs`'s `SafeAction` takes: every expression shape
+/// the interpreter can ever be asked to evaluate is enumerable here,
+/// in the source, ahead of time — no field-name strings, no general
+/// function calls.
 #[derive(Debug, Clone)]
-pub enum Condition {
-    PortOpen(u16),
-    OsContains(String),
+pub enum Expr {
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
+    Compare(Operand, CmpOp, Operand),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Ge,
+    Le,
+    Contains,
+}
+
+#[derive(Debug, Clone)]
+pub enum Operand {
+    Field(HostField),
+    /// The one call-shaped accessor: `host.service(<port>)`. Not a
+    /// general function call — this is the only form that takes an
+    /// argument, and the argument can only ever be a port number.
+    ServiceOnPort(u16),
+    Lit(Literal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostField {
+    Ip,
+    Os,
+    Hostname,
+    Mac,
+    Vendor,
+    Ports,
+    Findings,
+}
+
+#[derive(Debug, Clone)]
+pub enum Literal {
+    Int(i64),
+    Str(String),
+}
+
 pub type Program = Vec<Stmt>;
