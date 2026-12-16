@@ -12,6 +12,15 @@ pub enum Token {
     Str(String),
     LBrace,
     RBrace,
+    /// `(` / `)` — introduced for the expression grammar's grouping and
+    /// the one call-shaped accessor, `host.service(<port>)`. Comparison
+    /// operators (`==`, `!=`, `>=`, `<=`, `>`, `<`) and `host.field`
+    /// paths deliberately need no new token: none of `=`, `!`, `<`,
+    /// `>`, `.` are word-boundary characters, so they already lex as
+    /// ordinary `Word`s and the parser decides what they mean, exactly
+    /// as this lexer's design already does for every other keyword.
+    LParen,
+    RParen,
     Newline,
     Eof,
 }
@@ -77,6 +86,14 @@ impl<'a> Lexer<'a> {
                     self.chars.next();
                     tokens.push(Spanned { token: Token::RBrace, line });
                 }
+                Some('(') => {
+                    self.chars.next();
+                    tokens.push(Spanned { token: Token::LParen, line });
+                }
+                Some(')') => {
+                    self.chars.next();
+                    tokens.push(Spanned { token: Token::RParen, line });
+                }
                 Some('"') => {
                     let tok = self.read_string(line)?;
                     tokens.push(tok);
@@ -129,7 +146,14 @@ impl<'a> Lexer<'a> {
     fn read_word(&mut self, line: usize) -> Spanned {
         let mut s = String::new();
         while let Some(&c) = self.chars.peek() {
-            if c.is_whitespace() || c == '{' || c == '}' || c == '"' || c == '#' {
+            if c.is_whitespace()
+                || c == '{'
+                || c == '}'
+                || c == '('
+                || c == ')'
+                || c == '"'
+                || c == '#'
+            {
                 break;
             }
             s.push(c);
@@ -157,6 +181,23 @@ mod tests {
         let src = "target 1.2.3.4\nreport to \"unterminated\n";
         let err = Lexer::new(src).tokenize().unwrap_err();
         assert!(err.contains("line 2"), "error was: {}", err);
+    }
+
+    #[test]
+    fn parens_are_distinct_tokens_not_absorbed_into_words() {
+        let src = "host.service(80)\n";
+        let tokens: Vec<Token> = Lexer::new(src).tokenize().unwrap().into_iter().map(|s| s.token).collect();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Word("host.service".to_string()),
+                Token::LParen,
+                Token::Word("80".to_string()),
+                Token::RParen,
+                Token::Newline,
+                Token::Eof,
+            ]
+        );
     }
 
     #[test]

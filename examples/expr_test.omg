@@ -1,0 +1,21 @@
+# Demonstrates the if-expression grammar added in this change. See
+# docs/design/expression-language.md for the full design.
+
+target 127.0.0.1
+authorized_scope 127.0.0.1
+
+discover hosts
+scan ports { ports 1-200 services }
+
+for each host {
+    if host.ports contains 22 and not host.os contains "windows" {
+        report
+    } else {
+        report to "no-ssh-or-windows.json"
+    }
+}
+
+# host.service(<port>) is the one call-shaped accessor.
+if host.service(22) == "ssh" {
+    report
+}

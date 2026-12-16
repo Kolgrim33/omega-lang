@@ -61,7 +61,7 @@ Scope enforcement (`src/interpreter.rs`) means `authorized_scope` (or the first 
 
 Compile-time variables (`src/vars.rs`) let you write `set name = "value"` anywhere in a script, and every `$name` elsewhere gets textually substituted with that value before the lexer ever runs. This is not a runtime variable system — a value can't depend on a scan result, only an earlier `set` in the same script. It was built this way deliberately: several fields (like port numbers) are parsed immediately during parsing, so a `$var` there would break parsing before any substitution could happen, and deferring that everywhere would be a much larger, riskier change than this feature needs. Because substitution happens as a pure text pass before parsing, the lexer, parser, and interpreter needed zero changes.
 
-Control flow (`src/ast.rs`, `src/interpreter.rs`) is narrow by design. `for each host { ... }` narrows the interpreter's host list to one host per iteration — every existing `scan_*` method already operates on "whatever hosts currently exist," so nothing about them needed to change — then merges results back together afterward. `if port <n> open { ... }` and `if os contains "<text>" { ... }` are the two supported conditions; this is not a general expression language.
+Control flow (`src/ast.rs`, `src/interpreter.rs`) is narrow by design. `for each host { ... }` narrows the interpreter's host list to one host per iteration — every existing `scan_*` method already operates on "whatever hosts currently exist," so nothing about them needed to change — then merges results back together afterward. `if <expr> { ... }` takes a small, closed expression grammar: `and`/`or`/`not` with parentheses, comparisons (`==`, `!=`, `>`, `<`, `>=`, `<=`, `contains`), and a fixed set of host field accessors (`host.ip`, `host.os`, `host.hostname`, `host.mac`, `host.vendor`, `host.ports`, `host.findings`, `host.service(<port>)`) — not a general-purpose expression language (no variables bound to scan results, no functions, no user-defined comparisons; see `docs/design/expression-language.md` for the full design and what's deliberately out of scope). The older `if port <n> open { ... }` and `if os contains "<text>" { ... }` forms still work unchanged — they desugar to the same AST as `host.ports contains <n>` and `host.os contains "<text>"` — and `if` now optionally takes an `else { ... }` block.
 
 Real network backends (`src/backend.rs`, `src/scan.rs`) handle host discovery, port scanning, service identification, OS fingerprinting, and NSE scripts, all through a `ProbeBackend` trait so new backends can be added without touching the interpreter. If nmap is on `PATH`, Omega shells out to it — `-sn` for discovery, `-p`/a default port set for scanning, `-sV` for service ID, `-O` for OS fingerprinting, `--script <category>` for NSE — and parses its output. OS detection checks for root privileges up front and fails with a clear message rather than nmap's less friendly error, and NSE and OS scans carry timeouts (`--script-timeout`, `--host-timeout`) so a script category with a long internal timeout can't hang a run indefinitely. If nmap isn't installed, Omega falls back to its own parallel TCP-connect probing plus a small built-in port/service table for discovery, scanning, and service ID, so the language still runs end to end with zero external tools. OS detection and NSE scripts have no honest TCP-connect equivalent, so the fallback backend reports those as unsupported rather than faking a result.
 
@@ -196,11 +196,26 @@ for each host {                         # iterate discovered hosts one at a
 }                                        # statement inside applies to just
                                          # that host
 
-if port <n> open {                      # narrow, specific conditions only —
-    ...                                  # not a general expression language
-}
-if os contains "<text>" {
+if <expr> {                             # a small, closed expression grammar —
+    ...                                  # see docs/design/expression-language.md
+} else {                                 # else is optional
     ...
+}
+
+# <expr> grammar:
+#   and / or / not, with ( ) for grouping
+#   ==  !=  >  <  >=  <=  contains
+#   host.ip  host.os  host.hostname  host.mac  host.vendor
+#   host.ports            (contains only, e.g. host.ports contains 22)
+#   host.findings         (contains only, substring match on any finding)
+#   host.service(<port>)  (the one call-shaped accessor)
+#   >/</>=/<= only work on numbers — not on strings (no version compare)
+
+if port <n> open {                      # still works — sugar for
+    ...                                  # host.ports contains <n>
+}
+if os contains "<text>" {               # still works — sugar for
+    ...                                  # host.os contains "<text>"
 }
 
 assessment "name" { ... }               # named wrapper — can contain any of the above
@@ -220,4 +235,4 @@ make test
 
 ## What's next (not built yet)
 
-Per-host detail in audit logging is still missing — it currently logs per-statement only, not which specific host in a range was out of scope or which credential pair succeeded. `scan ptr`'s hostname result isn't in the JSON/HTML report output yet, only stdout. Subdomain discovery will move toward Certificate Transparency (crt.sh-style) lookups, replacing or supplementing the current wordlist approach with real-world coverage. DNS zone transfer (AXFR) testing is on the roadmap. A full, encrypting TLS client would let `scan web` fetch real HTTPS content — `scan tls` currently only reads certificate/protocol metadata from a partial, unencrypted handshake. A dry-run/explain mode to preview exactly what a script would do before it touches the network is planned, along with SNMP and SMB-specific information-disclosure checks, cookie security flags and CORS misconfiguration checks, HTTP method enumeration, and WHOIS lookups. An attack-surface summary section in reports, ranking findings across the whole engagement rather than just per-host, is also on the list, as is UDP scanning and a higher (but still deliberate) host-count cap for larger network ranges. The OUI vendor table for `scan network` will grow beyond its current ~24 curated entries toward something closer to the full IEEE registry. Finally, the `scan <ip>` one-line shorthand and `monitor network` / `when ... detected { }` event-driven blocks from the original design doc, along with IPv6 support in the CIDR module, are still on the list.
+Per-host detail in audit logging is still missing — it currently logs per-statement only, not which specific host in a range was out of scope or which credential pair succeeded. Subdomain discovery will move toward Certificate Transparency (crt.sh-style) lookups, replacing or supplementing the current wordlist approach with real-world coverage. DNS zone transfer (AXFR) testing is on the roadmap. A full, encrypting TLS client would let `scan web` fetch real HTTPS content — `scan tls` currently only reads certificate/protocol metadata from a partial, unencrypted handshake. A dry-run/explain mode to preview exactly what a script would do before it touches the network is planned, along with SNMP and SMB-specific information-disclosure checks, cookie security flags and CORS misconfiguration checks, HTTP method enumeration, and WHOIS lookups. An attack-surface summary section in reports, ranking findings across the whole engagement rather than just per-host, is also on the list, as is UDP scanning and a higher (but still deliberate) host-count cap for larger network ranges. The OUI vendor table for `scan network` will grow beyond its current ~24 curated entries toward something closer to the full IEEE registry. Finally, the `scan <ip>` one-line shorthand and `monitor network` / `when ... detected { }` event-driven blocks from the original design doc, along with IPv6 support in the CIDR module, are still on the list.

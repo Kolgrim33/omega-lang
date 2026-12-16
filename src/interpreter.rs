@@ -1,7 +1,7 @@
 use crate::arp;
 use crate::ast::{
-    Condition, DnsScanOptions, ExportDestination, ExportFormat, Program, ReportDestination,
-    ReportFormat, ScanOptions, Stmt, TlsScanOptions, WebScanOptions,
+    CmpOp, DnsScanOptions, ExportDestination, ExportFormat, Expr, HostField, Literal, Operand,
+    Program, ReportDestination, ReportFormat, ScanOptions, Stmt, TlsScanOptions, WebScanOptions,
 };
 use crate::audit;
 use crate::credcheck;
@@ -27,6 +27,69 @@ pub struct Host {
     pub mac: Option<String>,
     pub vendor: Option<String>,
     pub hostname: Option<String>,
+}
+
+/// A runtime value produced while evaluating an `if` expression (see
+/// ast.rs's `Expr`/`Operand`). Deliberately not part of the AST: this
+/// is purely an evaluation-time concept, so nothing constructs one
+/// outside `eval_expr` and its helpers below.
+#[derive(Debug, Clone)]
+enum Value {
+    Int(i64),
+    Str(String),
+    /// An `Option<_>` host field (e.g. `host.os`) that wasn't set —
+    /// `os_detect` never ran, ARP never populated `mac`, etc. Every
+    /// comparison against `None` is `false`, including `None == None`,
+    /// since Omega has no "is set" operator in v1; the only observable
+    /// effect is that a comparison quietly doesn't match, matching the
+    /// pre-existing `OsContains` behavior against a host with no
+    /// detected OS.
+    None,
+}
+
+fn value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Int(_) => "a number",
+        Value::Str(_) => "a string",
+        Value::None => "unset",
+    }
+}
+
+/// Comparison over two already-evaluated `Value`s. Kept as a free
+/// function (not a method) since it needs no interpreter state — it's
+/// pure data-in, bool-or-error-out, which is also what makes it cheap
+/// to unit test directly without constructing an `Interpreter`.
+fn eval_value_compare(left: &Value, op: CmpOp, right: &Value) -> Result<bool, String> {
+    use Value::*;
+    if matches!(left, None) || matches!(right, None) {
+        // See `Value::None`'s doc comment: unset always compares false,
+        // not an error — a missing OS/MAC/hostname shouldn't abort an
+        // `if` that also checks other fields with `and`/`or`.
+        return Ok(false);
+    }
+    match (left, op, right) {
+        (Int(a), CmpOp::Eq, Int(b)) => Ok(a == b),
+        (Int(a), CmpOp::Ne, Int(b)) => Ok(a != b),
+        (Int(a), CmpOp::Gt, Int(b)) => Ok(a > b),
+        (Int(a), CmpOp::Lt, Int(b)) => Ok(a < b),
+        (Int(a), CmpOp::Ge, Int(b)) => Ok(a >= b),
+        (Int(a), CmpOp::Le, Int(b)) => Ok(a <= b),
+        (Str(a), CmpOp::Eq, Str(b)) => Ok(a == b),
+        (Str(a), CmpOp::Ne, Str(b)) => Ok(a != b),
+        // Case-insensitive substring match — matches the pre-existing
+        // `OsContains` behavior exactly (see
+        // docs/design/expression-language.md, "Evaluation model").
+        (Str(a), CmpOp::Contains, Str(b)) => Ok(a.to_lowercase().contains(&b.to_lowercase())),
+        (Str(_), CmpOp::Gt | CmpOp::Lt | CmpOp::Ge | CmpOp::Le, Str(_)) => Err(
+            "'>'/'<'/'>='/'<=' aren't supported on strings — lexicographic ordering would silently misorder version-looking strings like \"10\" before \"9\"; use '==' or 'contains' instead".to_string(),
+        ),
+        (a, op, b) => Err(format!(
+            "type mismatch: cannot compare {} {:?} {}",
+            value_kind(a),
+            op,
+            value_kind(b)
+        )),
+    }
 }
 
 pub struct Interpreter {
@@ -158,7 +221,9 @@ impl Interpreter {
             },
             Stmt::Timing(profile) => crate::parallel::set_timing(profile),
             Stmt::ForEachHost { body } => self.exec_for_each_host(body),
-            Stmt::If { condition, body } => self.exec_if(condition, body),
+            Stmt::If { condition, body, else_body, line } => {
+                self.exec_if(condition, body, else_body.as_deref(), *line)
+            }
             Stmt::Verify { module } => self.exec_verify(module),
             Stmt::Try { body, rescue } => self.exec_try(body, rescue.as_deref()),
             Stmt::Exploit { module, options } => self.exec_exploit(module, options),
@@ -207,21 +272,143 @@ impl Interpreter {
         final_result
     }
 
-    fn eval_condition(&self, condition: &Condition) -> bool {
-        match condition {
-            Condition::PortOpen(port) => self.hosts.iter().any(|h| h.open_ports.contains(port)),
-            Condition::OsContains(text) => self.hosts.iter().any(|h| {
-                h.os
-                    .as_deref()
-                    .map(|os| os.to_lowercase().contains(&text.to_lowercase()))
-                    .unwrap_or(false)
-            }),
+    /// A runtime value produced by evaluating an `Operand`. Not part of
+    /// the AST (see ast.rs's `Expr` doc comment) — this only exists
+    /// during evaluation, inside this function and its helpers.
+    fn operand_value(&self, operand: &Operand) -> Value {
+        match operand {
+            Operand::Lit(Literal::Int(n)) => Value::Int(*n),
+            Operand::Lit(Literal::Str(s)) => Value::Str(s.clone()),
+            Operand::Field(field) => self.field_values(*field),
+            Operand::ServiceOnPort(port) => {
+                // "any current host's service on this port" — same
+                // any-host-in-scope convention eval_expr uses
+                // everywhere else, so this composes correctly both at
+                // the top level and inside `for each host`.
+                let found = self.hosts.iter().find_map(|h| {
+                    h.services
+                        .iter()
+                        .find(|(p, _)| p == port)
+                        .map(|(_, s)| s.clone())
+                });
+                match found {
+                    Some(s) => Value::Str(s),
+                    None => Value::None,
+                }
+            }
         }
     }
 
-    fn exec_if(&mut self, condition: &Condition, body: &[Stmt]) -> Result<(), String> {
-        if self.eval_condition(condition) {
+    /// For single-valued fields (not `ports`/`findings`), returns the
+    /// first current host's value; `eval_compare` handles those two
+    /// list-shaped fields itself, before this is ever called, so the
+    /// only fields reaching here are genuinely single strings —
+    /// "first host" matches today's existing one-host-in-scope
+    /// convention inside `for each host`, and is a reasonable choice
+    /// at the top level too (comparing a mixed set of hosts' OS
+    /// strings with `==` in one expression isn't something any
+    /// existing script does, or a shape v1 needs to get right).
+    fn field_values(&self, field: HostField) -> Value {
+        let host = match self.hosts.first() {
+            Some(h) => h,
+            None => return Value::None,
+        };
+        match field {
+            HostField::Ip => Value::Str(host.ip.clone()),
+            HostField::Os => host.os.clone().map(Value::Str).unwrap_or(Value::None),
+            HostField::Hostname => host.hostname.clone().map(Value::Str).unwrap_or(Value::None),
+            HostField::Mac => host.mac.clone().map(Value::Str).unwrap_or(Value::None),
+            HostField::Vendor => host.vendor.clone().map(Value::Str).unwrap_or(Value::None),
+            HostField::Ports | HostField::Findings => unreachable!(
+                "eval_compare intercepts host.ports/host.findings as list-shaped \
+                 fields before any Operand is turned into a single Value; \
+                 field_values should never be called with either"
+            ),
+        }
+    }
+
+    fn eval_compare(&self, left: &Operand, op: CmpOp, right: &Operand) -> Result<bool, String> {
+        // `ports`/`findings` are list-shaped fields: unlike every other
+        // operand, "does this match" has to be asked per-host (a port
+        // open on host A and a different port open on host B shouldn't
+        // combine into one flattened list), so they're handled here,
+        // ahead of the generic single-Value path below, exactly the
+        // way the old `Condition::PortOpen` checked
+        // `self.hosts.iter().any(...)` directly instead of building an
+        // intermediate value first.
+        if let Operand::Field(HostField::Ports) = left {
+            if op != CmpOp::Contains {
+                return Err(format!(
+                    "host.ports only supports 'contains' (got {:?})",
+                    op
+                ));
+            }
+            let needle = match right {
+                Operand::Lit(Literal::Int(n)) => *n,
+                other => {
+                    return Err(format!(
+                        "host.ports contains expects a port number, found {:?}",
+                        other
+                    ))
+                }
+            };
+            return Ok(self
+                .hosts
+                .iter()
+                .any(|h| h.open_ports.iter().any(|p| *p as i64 == needle)));
+        }
+        if let Operand::Field(HostField::Findings) = left {
+            if op != CmpOp::Contains {
+                return Err(format!(
+                    "host.findings only supports 'contains' (got {:?})",
+                    op
+                ));
+            }
+            let needle = match right {
+                Operand::Lit(Literal::Str(s)) => s.to_lowercase(),
+                other => {
+                    return Err(format!(
+                        "host.findings contains expects a string, found {:?}",
+                        other
+                    ))
+                }
+            };
+            return Ok(self
+                .hosts
+                .iter()
+                .any(|h| h.findings.iter().any(|f| f.to_lowercase().contains(&needle))));
+        }
+
+        let lv = self.operand_value(left);
+        let rv = self.operand_value(right);
+        eval_value_compare(&lv, op, &rv)
+    }
+
+    fn eval_expr(&self, expr: &Expr) -> Result<bool, String> {
+        match expr {
+            Expr::And(a, b) => Ok(self.eval_expr(a)? && self.eval_expr(b)?),
+            Expr::Or(a, b) => Ok(self.eval_expr(a)? || self.eval_expr(b)?),
+            Expr::Not(inner) => Ok(!self.eval_expr(inner)?),
+            Expr::Compare(left, op, right) => self.eval_compare(left, *op, right),
+        }
+    }
+
+    fn exec_if(
+        &mut self,
+        condition: &Expr,
+        body: &[Stmt],
+        else_body: Option<&[Stmt]>,
+        line: usize,
+    ) -> Result<(), String> {
+        let matched = self
+            .eval_expr(condition)
+            .map_err(|e| format!("line {}: {}", line, e))?;
+        if matched {
             for stmt in body {
+                self.exec(stmt)?;
+            }
+        } else if let Some(else_body) = else_body {
+            for stmt in else_body {
                 self.exec(stmt)?;
             }
         }
@@ -1052,5 +1239,234 @@ fn in_scope(scope: Option<Cidr>, ip: u32) -> bool {
     match scope {
         Some(s) => s.contains(ip),
         None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(ip: &str) -> Host {
+        Host {
+            ip: ip.to_string(),
+            open_ports: vec![],
+            services: vec![],
+            os: None,
+            findings: vec![],
+            mac: None,
+            vendor: None,
+            hostname: None,
+        }
+    }
+
+    fn interp_with(hosts: Vec<Host>) -> Interpreter {
+        let mut i = Interpreter::new();
+        i.hosts = hosts;
+        i
+    }
+
+    fn cmp(field: HostField, op: CmpOp, lit: Literal) -> Expr {
+        Expr::Compare(Operand::Field(field), op, Operand::Lit(lit))
+    }
+
+    // --- each HostField, present and absent ---
+
+    #[test]
+    fn os_field_present_matches_contains_case_insensitively() {
+        let mut h = host("10.0.0.1");
+        h.os = Some("Linux 5.15".to_string());
+        let i = interp_with(vec![h]);
+        assert!(i
+            .eval_expr(&cmp(HostField::Os, CmpOp::Contains, Literal::Str("linux".to_string())))
+            .unwrap());
+    }
+
+    #[test]
+    fn os_field_absent_never_matches() {
+        let i = interp_with(vec![host("10.0.0.1")]); // os: None
+        assert!(!i
+            .eval_expr(&cmp(HostField::Os, CmpOp::Contains, Literal::Str("linux".to_string())))
+            .unwrap());
+    }
+
+    #[test]
+    fn hostname_mac_vendor_fields_round_trip_through_eq() {
+        let mut h = host("10.0.0.1");
+        h.hostname = Some("printer.lan".to_string());
+        h.mac = Some("AA:BB:CC:DD:EE:FF".to_string());
+        h.vendor = Some("Acme Corp".to_string());
+        let i = interp_with(vec![h]);
+        assert!(i
+            .eval_expr(&cmp(HostField::Hostname, CmpOp::Eq, Literal::Str("printer.lan".to_string())))
+            .unwrap());
+        assert!(i
+            .eval_expr(&cmp(HostField::Mac, CmpOp::Eq, Literal::Str("AA:BB:CC:DD:EE:FF".to_string())))
+            .unwrap());
+        assert!(i
+            .eval_expr(&cmp(HostField::Vendor, CmpOp::Eq, Literal::Str("Acme Corp".to_string())))
+            .unwrap());
+    }
+
+    #[test]
+    fn ip_field_is_always_present_since_it_is_not_optional() {
+        let i = interp_with(vec![host("10.0.0.1")]);
+        assert!(i
+            .eval_expr(&cmp(HostField::Ip, CmpOp::Eq, Literal::Str("10.0.0.1".to_string())))
+            .unwrap());
+    }
+
+    // --- `contains`, all three shapes ---
+
+    #[test]
+    fn ports_contains_list_of_int_shape() {
+        let mut h = host("10.0.0.1");
+        h.open_ports = vec![22, 80, 443];
+        let i = interp_with(vec![h]);
+        assert!(i
+            .eval_expr(&cmp(HostField::Ports, CmpOp::Contains, Literal::Int(22)))
+            .unwrap());
+        assert!(!i
+            .eval_expr(&cmp(HostField::Ports, CmpOp::Contains, Literal::Int(21)))
+            .unwrap());
+    }
+
+    #[test]
+    fn os_contains_string_shape() {
+        let mut h = host("10.0.0.1");
+        h.os = Some("Ubuntu Linux".to_string());
+        let i = interp_with(vec![h]);
+        assert!(i
+            .eval_expr(&cmp(HostField::Os, CmpOp::Contains, Literal::Str("UBUNTU".to_string())))
+            .unwrap());
+    }
+
+    #[test]
+    fn findings_contains_list_of_string_shape() {
+        let mut h = host("10.0.0.1");
+        h.findings = vec!["exposed .git/config".to_string(), "missing CSP header".to_string()];
+        let i = interp_with(vec![h]);
+        assert!(i
+            .eval_expr(&cmp(HostField::Findings, CmpOp::Contains, Literal::Str("CSP".to_string())))
+            .unwrap());
+        assert!(!i
+            .eval_expr(&cmp(HostField::Findings, CmpOp::Contains, Literal::Str("sql injection".to_string())))
+            .unwrap());
+    }
+
+    // --- any-host (top level) vs per-host (inside for-each) scoping ---
+
+    #[test]
+    fn top_level_any_host_semantics_match_if_at_least_one_host_qualifies() {
+        let mut a = host("10.0.0.1");
+        a.open_ports = vec![22];
+        let b = host("10.0.0.2"); // no open ports
+        let i = interp_with(vec![a, b]);
+        // Neither host alone has *only* this shape, but "any host" means
+        // this is true because host a has port 22 open.
+        assert!(i
+            .eval_expr(&cmp(HostField::Ports, CmpOp::Contains, Literal::Int(22)))
+            .unwrap());
+    }
+
+    #[test]
+    fn narrowed_to_one_host_only_that_host_is_checked() {
+        // Mirrors what exec_for_each_host does: self.hosts narrowed to
+        // exactly one host per iteration, so the same eval_expr call
+        // now means "this host" instead of "any host".
+        let mut only = host("10.0.0.2");
+        only.open_ports = vec![80]; // not 22
+        let i = interp_with(vec![only]);
+        assert!(!i
+            .eval_expr(&cmp(HostField::Ports, CmpOp::Contains, Literal::Int(22)))
+            .unwrap());
+    }
+
+    // --- and/or/not composition ---
+
+    #[test]
+    fn and_or_not_evaluate_correctly() {
+        let mut h = host("10.0.0.1");
+        h.open_ports = vec![22, 80];
+        h.os = Some("Linux".to_string());
+        let i = interp_with(vec![h]);
+
+        let ssh = cmp(HostField::Ports, CmpOp::Contains, Literal::Int(22));
+        let http = cmp(HostField::Ports, CmpOp::Contains, Literal::Int(80));
+        let windows = cmp(HostField::Os, CmpOp::Contains, Literal::Str("windows".to_string()));
+
+        assert!(i.eval_expr(&Expr::And(Box::new(ssh.clone()), Box::new(http.clone()))).unwrap());
+        assert!(i.eval_expr(&Expr::Or(Box::new(http.clone()), Box::new(windows.clone()))).unwrap());
+        assert!(i.eval_expr(&Expr::Not(Box::new(windows))).unwrap());
+        assert!(!i.eval_expr(&Expr::And(Box::new(ssh), Box::new(Expr::Not(Box::new(http)))).clone()).unwrap());
+    }
+
+    // --- host.service(<port>) ---
+
+    #[test]
+    fn service_on_port_resolves_to_the_services_vec_entry() {
+        let mut h = host("10.0.0.1");
+        h.services = vec![(80, "nginx".to_string())];
+        let i = interp_with(vec![h]);
+        assert!(i
+            .eval_expr(&Expr::Compare(
+                Operand::ServiceOnPort(80),
+                CmpOp::Eq,
+                Operand::Lit(Literal::Str("nginx".to_string()))
+            ))
+            .unwrap());
+    }
+
+    #[test]
+    fn service_on_unscanned_port_is_none_and_never_matches() {
+        let i = interp_with(vec![host("10.0.0.1")]); // no services at all
+        assert!(!i
+            .eval_expr(&Expr::Compare(
+                Operand::ServiceOnPort(80),
+                CmpOp::Eq,
+                Operand::Lit(Literal::Str("nginx".to_string()))
+            ))
+            .unwrap());
+    }
+
+    // --- runtime type errors, with line prefix via exec_if ---
+
+    #[test]
+    fn comparing_two_strings_with_greater_than_is_a_runtime_type_error() {
+        let i = interp_with(vec![]);
+        let err = i
+            .eval_expr(&Expr::Compare(
+                Operand::Lit(Literal::Str("10".to_string())),
+                CmpOp::Gt,
+                Operand::Lit(Literal::Str("9".to_string())),
+            ))
+            .unwrap_err();
+        assert!(err.contains("strings"), "error was: {}", err);
+    }
+
+    #[test]
+    fn exec_if_prefixes_a_runtime_type_error_with_its_line() {
+        let mut i = interp_with(vec![]);
+        let bad_condition = Expr::Compare(
+            Operand::Lit(Literal::Str("10".to_string())),
+            CmpOp::Gt,
+            Operand::Lit(Literal::Str("9".to_string())),
+        );
+        let err = i.exec_if(&bad_condition, &[], None, 42).unwrap_err();
+        assert!(err.starts_with("line 42:"), "error was: {}", err);
+    }
+
+    #[test]
+    fn exec_if_runs_else_body_when_condition_is_false() {
+        let mut i = interp_with(vec![host("10.0.0.1")]); // no open ports
+        let condition = cmp(HostField::Ports, CmpOp::Contains, Literal::Int(22));
+        // AuthorizedScope only ever mutates in-memory interpreter
+        // state (no file/network I/O, no global/static state), which
+        // is what makes it a safe, deterministic way to prove the else
+        // branch — not the if branch — actually ran: it starts `None`
+        // and we assert it became `Some` after exec_if.
+        assert!(i.authorized_scope.is_none());
+        let else_body = vec![Stmt::AuthorizedScope("10.0.0.0/8".to_string())];
+        assert!(i.exec_if(&condition, &[], Some(&else_body), 1).is_ok());
+        assert!(i.authorized_scope.is_some());
     }
 }

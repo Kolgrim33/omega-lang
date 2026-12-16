@@ -1,4 +1,4 @@
-use crate::ast::{Condition, DnsScanOptions, ExploitOptions, ExportDestination, ExportFormat, Program, ReportDestination, ReportFormat, ScanOptions, Stmt, TlsScanOptions, WebScanOptions};
+use crate::ast::{CmpOp, DnsScanOptions, ExploitOptions, ExportDestination, ExportFormat, Expr, HostField, Literal, Operand, Program, ReportDestination, ReportFormat, ScanOptions, Stmt, TlsScanOptions, WebScanOptions};
 use crate::lexer::{Spanned, Token};
 
 pub struct Parser {
@@ -98,9 +98,15 @@ impl Parser {
                 Ok(Stmt::ForEachHost { body })
             }
             "if" => {
-                let condition = self.parse_condition()?;
+                let condition = self.parse_expr()?;
                 let body = self.parse_block()?;
-                Ok(Stmt::If { condition, body })
+                self.skip_newlines();
+                let else_body = if self.match_word("else") {
+                    Some(self.parse_block()?)
+                } else {
+                    None
+                };
+                Ok(Stmt::If { condition, body, else_body, line })
             }
             "export" => {
                 self.expect_exact_word("hosts")?;
@@ -322,24 +328,163 @@ impl Parser {
         self.expect(&Token::RBrace)?;
         Ok(body)
     }
-    fn parse_condition(&mut self) -> Result<Condition, String> {
+    // --- expression grammar for `if` ---
+    // See docs/design/expression-language.md. Precedence, loosest to
+    // tightest: or, and, not, comparison. Grouping with "(" expr ")" is
+    // handled one level below `not` (in `parse_primary_or_group`)
+    // rather than inside `parse_operand`, because `Operand` in ast.rs
+    // only holds leaf values (a field or a literal) — a parenthesized
+    // group is a full `Expr` (which may itself be an `And`/`Or`), not a
+    // leaf, so it can't be represented as one of `Compare`'s two sides.
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_and()?;
+        while self.match_word("or") {
+            let right = self.parse_and()?;
+            left = Expr::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_not()?;
+        while self.match_word("and") {
+            let right = self.parse_not()?;
+            left = Expr::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> Result<Expr, String> {
+        if self.match_word("not") {
+            let inner = self.parse_not()?;
+            return Ok(Expr::Not(Box::new(inner)));
+        }
+        self.parse_primary_or_group()
+    }
+
+    fn parse_primary_or_group(&mut self) -> Result<Expr, String> {
+        if self.check(&Token::LParen) {
+            self.advance();
+            let inner = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(inner);
+        }
+        self.parse_comparison()
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr, String> {
         let line = self.current_line();
-        let key = self.expect_word("a condition (port, os)")?;
-        match key.as_str() {
-            "port" => {
+
+        // Legacy sugar, kept so every existing script still parses
+        // unmodified: "port <n> open" and "os contains \"<text>\""
+        // desugar straight into the same Expr the new grammar produces
+        // (see docs/design/expression-language.md, "Backward
+        // compatibility"), so the interpreter only ever evaluates one
+        // shape of AST.
+        if let Token::Word(w) = self.peek().clone() {
+            if w == "port" {
+                self.advance();
                 let raw = self.expect_word("a port number")?;
                 let port: u16 = raw
                     .parse()
                     .map_err(|_| self.err_at(line, format!("invalid port '{}'", raw)))?;
                 self.expect_exact_word("open")?;
-                Ok(Condition::PortOpen(port))
+                return Ok(Expr::Compare(
+                    Operand::Field(HostField::Ports),
+                    CmpOp::Contains,
+                    Operand::Lit(Literal::Int(port as i64)),
+                ));
             }
-            "os" => {
+            if w == "os" {
+                self.advance();
                 self.expect_exact_word("contains")?;
                 let text = self.expect_string("text to match in the OS string")?;
-                Ok(Condition::OsContains(text))
+                return Ok(Expr::Compare(
+                    Operand::Field(HostField::Os),
+                    CmpOp::Contains,
+                    Operand::Lit(Literal::Str(text)),
+                ));
             }
-            other => Err(self.err_at(line, format!("unknown condition '{}'", other))),
+        }
+
+        let left = self.parse_operand()?;
+        let op = self.parse_cmp_op()?;
+        let right = self.parse_operand()?;
+        Ok(Expr::Compare(left, op, right))
+    }
+
+    fn parse_cmp_op(&mut self) -> Result<CmpOp, String> {
+        let line = self.current_line();
+        let w = self.expect_word("a comparison operator (==, !=, >, <, >=, <=, contains)")?;
+        match w.as_str() {
+            "==" => Ok(CmpOp::Eq),
+            "!=" => Ok(CmpOp::Ne),
+            ">" => Ok(CmpOp::Gt),
+            "<" => Ok(CmpOp::Lt),
+            ">=" => Ok(CmpOp::Ge),
+            "<=" => Ok(CmpOp::Le),
+            "contains" => Ok(CmpOp::Contains),
+            other => Err(self.err_at(line, format!("unknown comparison operator '{}' (expected ==, !=, >, <, >=, <=, or contains)", other))),
+        }
+    }
+
+    fn parse_operand(&mut self) -> Result<Operand, String> {
+        let line = self.current_line();
+        match self.peek().clone() {
+            Token::Word(w) => {
+                if let Some(field) = w.strip_prefix("host.") {
+                    self.advance();
+                    return self.parse_host_field(field, line);
+                }
+                if let Ok(n) = w.parse::<i64>() {
+                    self.advance();
+                    return Ok(Operand::Lit(Literal::Int(n)));
+                }
+                Err(self.err_at(line, format!("expected 'host.<field>' or a number, found '{}'", w)))
+            }
+            Token::Str(s) => {
+                self.advance();
+                Ok(Operand::Lit(Literal::Str(s)))
+            }
+            other => Err(self.err_at(line, format!("expected an operand (host.<field>, a number, or a string), found {:?}", other))),
+        }
+    }
+
+    /// `field` is everything after the "host." prefix `parse_operand`
+    /// already stripped, e.g. "os" or "service". The closed match here
+    /// is the one place a `host.<field>` expression gets accepted or
+    /// rejected — see ast.rs's `HostField` doc comment for why this is
+    /// a closed enum rather than a generic property-path lookup.
+    fn parse_host_field(&mut self, field: &str, line: usize) -> Result<Operand, String> {
+        match field {
+            "ip" => Ok(Operand::Field(HostField::Ip)),
+            "os" => Ok(Operand::Field(HostField::Os)),
+            "hostname" => Ok(Operand::Field(HostField::Hostname)),
+            "mac" => Ok(Operand::Field(HostField::Mac)),
+            "vendor" => Ok(Operand::Field(HostField::Vendor)),
+            "ports" => Ok(Operand::Field(HostField::Ports)),
+            "findings" => Ok(Operand::Field(HostField::Findings)),
+            "service" => {
+                self.expect(&Token::LParen)?;
+                let raw = self.expect_word("a port number")?;
+                let port: u16 = raw.parse().map_err(|_| {
+                    self.err_at(line, format!("invalid port '{}' in host.service(...)", raw))
+                })?;
+                self.expect(&Token::RParen)?;
+                Ok(Operand::ServiceOnPort(port))
+            }
+            other => Err(self.err_at(
+                line,
+                format!(
+                    "unknown host field 'host.{}' (expected ip, os, hostname, mac, vendor, ports, findings, or service(<port>))",
+                    other
+                ),
+            )),
         }
     }
     // --- token helpers ---
@@ -462,5 +607,126 @@ mod tests {
             Stmt::ScanPorts { options } => assert!(options.cve_lookup),
             other => panic!("expected ScanPorts, got {:?}", other),
         }
+    }
+
+    fn parse_if_condition(src: &str) -> Expr {
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let program = Parser::new(tokens).parse_program().unwrap();
+        match program.into_iter().next().unwrap() {
+            Stmt::If { condition, .. } => condition,
+            other => panic!("expected If, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn legacy_port_open_desugars_to_host_ports_contains() {
+        let legacy = parse_if_condition("if port 22 open {\n    report\n}\n");
+        let modern = parse_if_condition("if host.ports contains 22 {\n    report\n}\n");
+        assert_eq!(format!("{:?}", legacy), format!("{:?}", modern));
+        match legacy {
+            Expr::Compare(Operand::Field(HostField::Ports), CmpOp::Contains, Operand::Lit(Literal::Int(22))) => {}
+            other => panic!("unexpected desugaring: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn legacy_os_contains_desugars_to_host_os_contains() {
+        let legacy = parse_if_condition("if os contains \"linux\" {\n    report\n}\n");
+        let modern = parse_if_condition("if host.os contains \"linux\" {\n    report\n}\n");
+        assert_eq!(format!("{:?}", legacy), format!("{:?}", modern));
+    }
+
+    #[test]
+    fn and_or_not_parse_with_expected_precedence() {
+        // "a or b and c" should group as "a or (b and c)", i.e. the
+        // top-level node is Or, not And.
+        let expr = parse_if_condition(
+            "if host.ports contains 22 or host.ports contains 80 and host.os contains \"linux\" {\n    report\n}\n",
+        );
+        match expr {
+            Expr::Or(_, right) => match *right {
+                Expr::And(_, _) => {}
+                other => panic!("expected And on the right of Or, got {:?}", other),
+            },
+            other => panic!("expected top-level Or, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn not_binds_tighter_than_and() {
+        let expr = parse_if_condition("if not host.ports contains 22 and host.ports contains 80 {\n    report\n}\n");
+        match expr {
+            Expr::And(left, _) => match *left {
+                Expr::Not(_) => {}
+                other => panic!("expected Not on the left of And, got {:?}", other),
+            },
+            other => panic!("expected top-level And, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parentheses_override_default_precedence() {
+        // "(a or b) and c" must stay grouped as written, not
+        // re-flattened into "a or (b and c)".
+        let expr = parse_if_condition(
+            "if (host.ports contains 22 or host.ports contains 80) and host.os contains \"linux\" {\n    report\n}\n",
+        );
+        match expr {
+            Expr::And(left, _) => match *left {
+                Expr::Or(_, _) => {}
+                other => panic!("expected Or on the left of And, got {:?}", other),
+            },
+            other => panic!("expected top-level And, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn host_service_call_form_parses_port_argument() {
+        let expr = parse_if_condition("if host.service(80) == \"nginx\" {\n    report\n}\n");
+        match expr {
+            Expr::Compare(Operand::ServiceOnPort(80), CmpOp::Eq, Operand::Lit(Literal::Str(s))) => {
+                assert_eq!(s, "nginx");
+            }
+            other => panic!("unexpected parse: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn else_block_is_optional_and_parses_when_present() {
+        let src = "target 1.2.3.4\nif port 22 open {\n    report\n} else {\n    report to \"no-ssh.json\"\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let program = Parser::new(tokens).parse_program().unwrap();
+        match &program[1] {
+            Stmt::If { else_body: Some(body), .. } => assert_eq!(body.len(), 1),
+            other => panic!("expected If with an else_body, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn if_without_else_has_no_else_body() {
+        let expr_stmt = "target 1.2.3.4\nif port 22 open {\n    report\n}\n";
+        let tokens = Lexer::new(expr_stmt).tokenize().unwrap();
+        let program = Parser::new(tokens).parse_program().unwrap();
+        match &program[1] {
+            Stmt::If { else_body: None, .. } => {}
+            other => panic!("expected If with no else_body, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn unknown_host_field_is_a_line_prefixed_error() {
+        let src = "target 1.2.3.4\nif host.bogus == \"x\" {\n    report\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let err = Parser::new(tokens).parse_program().unwrap_err();
+        assert!(err.starts_with("line 2:"), "error was: {}", err);
+        assert!(err.contains("host.bogus"), "error was: {}", err);
+    }
+
+    #[test]
+    fn unknown_comparison_operator_is_a_clear_error() {
+        let src = "target 1.2.3.4\nif host.os ~~ \"linux\" {\n    report\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let err = Parser::new(tokens).parse_program().unwrap_err();
+        assert!(err.contains("unknown comparison operator"), "error was: {}", err);
     }
 }
