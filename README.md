@@ -8,6 +8,8 @@
   <strong>Omega</strong> — a programming language for cybersecurity automation.
 </p>
 
+Omega isn't trying to out-library Python or out-feature Metasploit — it can't, and chasing that is the wrong goal. What it can do is make a whole class of exploit code impossible to write by construction. A Metasploit module, or a Python exploit script, is arbitrary code: nothing in the language stops it from dropping a payload, opening a reverse shell, or doing anything else a process can do. An Omega exploit module (`src/exploits.rs`) is a plain data value — an id, a CVE, which ports it affects, a mandatory non-destructive verification step, and one `SafeAction` (today: read a proof file and report what came back). There is no `SafeAction` variant for a reverse shell or a payload drop, so an Omega module cannot express one — not "is disciplined about not doing it," *cannot*, the same way a function that returns `bool` cannot return a string. The interpreter also refuses to run `exploit` against any host that didn't first pass `verify` for that exact module, and every attempt — scope checks, verification results, proof read, cleanup — is written to the audit log. Growing Omega's exploit capability means adding a new data value to a reviewable, curated registry, not writing a new arbitrary script; the ceiling of harm is a property of the language, not a policy on top of it.
+
 Describe the security operation you want directly in Omega:
 
 ```omega
@@ -55,7 +57,7 @@ Building from source is also supported — see below.
 
 This is a real tree-walking interpreter, not a mockup.
 
-The lexer and parser (`src/lexer.rs`, `src/parser.rs`, `src/ast.rs`) turn `.omega`/`.omg` source into an AST covering `target`, `authorized_scope`, `discover [hosts]`, `scan ports { ... }`, `scan web { ... }`, `scan tls { ... }`, `scan creds`, `scan dns "..." { ... }`, `scan network`, `scan ptr`, `scan databases`, `identify services`, `report [to "..."]`, `export hosts to "..."`, `audit_log "..."`, `timing <profile>`, `set name = "value"`, `for each host { ... }`, `if <condition> { ... }`, and `assessment "name" { ... }` blocks.
+The lexer and parser (`src/lexer.rs`, `src/parser.rs`, `src/ast.rs`) turn `.omega`/`.omg` source into an AST covering `target`, `authorized_scope`, `discover [hosts]`, `scan ports { ... }`, `scan web { ... }`, `scan tls { ... }`, `scan creds`, `scan dns "..." { ... }`, `scan network`, `scan ptr`, `scan databases`, `identify services`, `report [to "..."]`, `export hosts to "..."`, `audit_log "..."`, `timing <profile>`, `set name = "value"`, `for each host { ... }`, `if <expr> { ... } [else { ... }]`, `verify "<id-or-CVE>" on hosts`, `exploit "<id-or-CVE>" on hosts { ... }`, `try { ... } rescue { ... }`, and `assessment "name" { ... }` blocks.
 
 Scope enforcement (`src/interpreter.rs`) means `authorized_scope` (or the first target, implicitly) is checked before every host is touched. A target outside scope is refused at runtime with `ERROR: target X is outside authorized scope.` instead of silently running. This matters more than usual for Omega: `scan creds` attempts real logins (a small, curated list of well-known defaults, not a wordlist), and `scan tls`, `scan web`, `scan network`, and `scan databases` all actively touch real hosts — only run these against systems you own or have explicit authorization to test.
 
@@ -82,6 +84,8 @@ Reverse DNS lookups (`src/dns.rs`) are what `scan ptr` performs, reusing the sam
 Local network discovery via ARP (`src/arp.rs`) is what `scan network` performs: it reads the OS's own ARP table (`/proc/net/arp` on Linux, `arp -a` on macOS/BSD) after forcing a connection sweep to populate it, rather than sending raw ARP packets directly, which would need an unsafe, Linux-only raw socket outside this project's design so far. It enriches already-discovered hosts with MAC address and a best-effort vendor (a small curated OUI table of about 24 common vendors, not the full IEEE registry), and can surface devices that answered ARP but received no port scan at all. Known limitations are that it only sees the local network segment, not across a router, and that ARP entries can go stale between the sweep and the read, so not every host is guaranteed a MAC on a given run.
 
 Audit logging (`src/audit.rs`) is turned on with `audit_log "path.jsonl"`, placed anywhere in a script. From that point on, every subsequent statement is logged as one JSON Lines entry: timestamp, action (like `scan_ports` or `scan_creds`), a brief detail string, and outcome — either `ok` or the error message. This is the accountability layer for real engagements, proof of exactly what was attempted and when, especially given how many of Omega's checks actively touch real hosts. It currently logs at the per-statement level, not per-host-within-a-scan, so it won't show which specific host in a /24 was out of scope or which credential pair succeeded — that detail still lives in stdout/report output.
+
+Exploit modules (`src/exploits.rs`) are what `verify "<id-or-CVE>" on hosts` and `exploit "<id-or-CVE>" on hosts { ... }` run — see the intro above for the safety design (`SafeAction` as a closed enum; a module is data, not code). `verify` runs the module's non-destructive proof probe against every in-scope host with an affected port open and records which ones came back vulnerable. `exploit` then refuses to touch any host that didn't pass that exact `verify` first, and inside its block, `safety verified_only` is mandatory (Omega implements no other safety profile), `proof read "<path>"` declares the marker file to read as proof, and `cleanup` requests the module's cleanup step (a no-op today, since the one shipped module and its `SafeAction::ReadMarker` action are read-only — the hook exists for a future action that does change target state). `try { ... } rescue { ... }` exists specifically so a refused exploit, or a verify that finds zero vulnerable hosts, doesn't abort the rest of the script — see `examples/exploit_test.omg` for the full verify → try/exploit → rescue → report flow. The module registry today holds one curated entry (`CVE-2021-41773`, an Apache path-traversal file read) — small and deliberately so, since each addition is a reviewable data value, not a line count to chase.
 
 Timing control (`src/parallel.rs`) is set with `timing aggressive` (the default, no delay), `timing normal` (a small pause between batches of concurrent probes), or `timing slow` (a larger pause). Since every scan type already funnels through the same parallel-map helper, this one setting throttles all of them uniformly — ports, web, TLS, credentials, network, databases — without needing separate throttling logic in each. The delay sits between batches of up to 32 concurrent items, not between every individual probe, since staggering every single one would defeat the point of running them concurrently at all.
 
@@ -216,6 +220,23 @@ if port <n> open {                      # still works — sugar for
 }
 if os contains "<text>" {               # still works — sugar for
     ...                                  # host.os contains "<text>"
+}
+
+verify "<id-or-CVE>" on hosts           # run a module's non-destructive proof
+                                         # probe; records which hosts came back
+                                         # vulnerable
+
+exploit "<id-or-CVE>" on hosts {        # refuses any host that didn't pass
+    safety verified_only                # verify first — mandatory, the only
+                                         # safety profile Omega implements
+    proof read "<path>"                 # the marker file to read as proof
+    cleanup                             # request the module's cleanup step
+}
+
+try {                                    # a refused exploit, or a verify that
+    ...                                  # finds nothing, doesn't abort the
+} rescue {                               # script — rescue runs instead and
+    ...                                  # the rest of the script continues
 }
 
 assessment "name" { ... }               # named wrapper — can contain any of the above
