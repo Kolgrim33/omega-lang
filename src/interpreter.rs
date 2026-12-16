@@ -4,6 +4,7 @@ use crate::ast::{
     Program, ReportDestination, ReportFormat, ScanOptions, Stmt, TlsScanOptions, WebScanOptions,
 };
 use crate::audit;
+use crate::backend::ProbeBackend;
 use crate::credcheck;
 use crate::cve;
 use crate::dbcheck;
@@ -101,6 +102,16 @@ pub struct Interpreter {
     /// Hosts confirmed vulnerable per module id, populated by `verify`
     /// and consumed by `exploit` (which refuses unverified hosts).
     verified: std::collections::HashMap<String, Vec<String>>,
+    /// The probe backend every scan-related `exec_*` method goes
+    /// through (nmap or the TCP-connect fallback in production — see
+    /// `scan::select_backend`). Stored here, rather than each
+    /// `exec_*` method calling `scan::select_backend()` fresh, so
+    /// `#[cfg(test)]` code in this module can swap in a mock
+    /// `ProbeBackend` and exercise the interpreter's actual scan
+    /// control flow (what gets recorded on which `Host`, error
+    /// propagation, scope checks before a probe even runs) without
+    /// touching a real network, process, or nmap installation.
+    backend: Box<dyn ProbeBackend + Send + Sync>,
 }
 
 const DEFAULT_WEB_PORTS: &[u16] = &[80, 8080, 8000, 8888, 443, 8443];
@@ -115,7 +126,19 @@ impl Interpreter {
             domain_findings: Vec::new(),
             audit: None,
             verified: std::collections::HashMap::new(),
+            backend: scan::select_backend(),
         }
+    }
+
+    /// Test-only: build an Interpreter with a specific backend (real or
+    /// mocked) instead of `scan::select_backend()`'s normal
+    /// nmap-or-TCP-connect choice. Not used by production code — `new()`
+    /// above is the only constructor `main.rs` ever calls.
+    #[cfg(test)]
+    fn with_backend(backend: Box<dyn ProbeBackend + Send + Sync>) -> Self {
+        let mut i = Self::new();
+        i.backend = backend;
+        i
     }
     pub fn run(&mut self, program: &Program) -> Result<(), String> {
         for stmt in program {
@@ -430,7 +453,7 @@ impl Interpreter {
             }
         }
 
-        let alive = scan::discover_hosts(&in_scope_ips);
+        let alive = scan::discover_hosts_with(self.backend.as_ref(), &in_scope_ips);
         for ip_str in &alive {
             println!("  host up: {}", ip_str);
             self.hosts.push(Host {
@@ -461,6 +484,7 @@ impl Interpreter {
 
         let scope = self.authorized_scope;
         let port_range = options.ports.as_deref();
+        let backend = self.backend.as_ref();
 
         let results: Vec<Result<(String, Vec<u16>), String>> =
             parallel_map(&self.hosts, |host| -> Result<(String, Vec<u16>), String> {
@@ -469,7 +493,7 @@ impl Interpreter {
                     eprintln!("ERROR: target {} is outside authorized scope.", host.ip);
                     return Ok((host.ip.clone(), Vec::new()));
                 }
-                let ports = scan::scan_ports(&host.ip, port_range)?;
+                let ports = backend.scan_ports(&host.ip, port_range)?;
                 Ok((host.ip.clone(), ports))
             });
 
@@ -606,7 +630,7 @@ impl Interpreter {
                 in_scope_ips.push(ip_str);
             }
         }
-        let _ = scan::discover_hosts(&in_scope_ips);
+        let _ = scan::discover_hosts_with(self.backend.as_ref(), &in_scope_ips);
 
         let arp_entries = arp::read_table();
         let mut enriched = 0;
@@ -1077,8 +1101,9 @@ impl Interpreter {
     fn exec_identify_services(&mut self) -> Result<(), String> {
         println!("identifying services...");
         let scannable: Vec<&Host> = self.hosts.iter().filter(|h| !h.open_ports.is_empty()).collect();
+        let backend = self.backend.as_ref();
         let results: Vec<(String, Vec<(u16, String)>)> = parallel_map(&scannable, |h| {
-            (h.ip.clone(), scan::identify_services(&h.ip, &h.open_ports))
+            (h.ip.clone(), backend.identify_services(&h.ip, &h.open_ports))
         });
 
         for (ip, services) in results {
@@ -1092,8 +1117,9 @@ impl Interpreter {
     fn exec_os_detect(&mut self) -> Result<(), String> {
         println!("detecting OS...");
         let ips: Vec<String> = self.hosts.iter().map(|h| h.ip.clone()).collect();
+        let backend = self.backend.as_ref();
         let results: Vec<(String, Result<String, String>)> =
-            parallel_map(&ips, |ip| (ip.clone(), scan::detect_os(ip)));
+            parallel_map(&ips, |ip| (ip.clone(), backend.detect_os(ip)));
 
         for (ip, result) in results {
             match result {
@@ -1114,8 +1140,9 @@ impl Interpreter {
     fn exec_nse_scripts(&mut self, category: &str) -> Result<(), String> {
         println!("running NSE scripts ({})...", category);
         let ips: Vec<String> = self.hosts.iter().map(|h| h.ip.clone()).collect();
+        let backend = self.backend.as_ref();
         let results: Vec<(String, Result<Vec<String>, String>)> = parallel_map(&ips, |ip| {
-            (ip.clone(), scan::run_nse_scripts(ip, category))
+            (ip.clone(), backend.run_nse_scripts(ip, category))
         });
 
         for (ip, result) in results {
@@ -1267,6 +1294,213 @@ mod tests {
 
     fn cmp(field: HostField, op: CmpOp, lit: Literal) -> Expr {
         Expr::Compare(Operand::Field(field), op, Operand::Lit(lit))
+    }
+
+    // --- a mocked ProbeBackend, so the tests below exercise the
+    // interpreter's actual exec_* control flow (which IP got asked
+    // which question, what got written onto which Host, how an error
+    // or an out-of-scope host propagates) without a real network,
+    // process, or nmap installation. Every answer is keyed by IP and
+    // looked up from a map built with the builder methods; anything
+    // not in a map falls back to the same "nothing found" default the
+    // real backends use (down / no ports / no services / unsupported).
+    //
+    // Call counts are tracked with AtomicUsize (not a plain counter)
+    // because ProbeBackend's methods all take `&self`, and
+    // interpreter.rs's exec_* methods run probes through parallel_map,
+    // which spawns real OS threads — a mock that is genuinely exercised
+    // the same way a real backend is has to be Sync, the same bound
+    // `self.backend: Box<dyn ProbeBackend + Send + Sync>` requires.
+    #[derive(Default)]
+    struct MockBackend {
+        up: std::collections::HashSet<String>,
+        ports: std::collections::HashMap<String, Result<Vec<u16>, String>>,
+        services: std::collections::HashMap<String, Vec<(u16, String)>>,
+        os: std::collections::HashMap<String, Result<String, String>>,
+        nse: std::collections::HashMap<String, Result<Vec<String>, String>>,
+        /// Shared with the test via `scan_ports_calls.clone()` *before*
+        /// the backend is boxed and moved into the Interpreter — a
+        /// trait object can't be downcast back to `MockBackend`
+        /// afterward, so this is how a test observes what the
+        /// interpreter actually called, not just the end result.
+        scan_ports_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MockBackend {
+        fn up_hosts(ips: &[&str]) -> Self {
+            MockBackend {
+                up: ips.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl ProbeBackend for MockBackend {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        fn discover_host(&self, ip: &str) -> bool {
+            self.up.contains(ip)
+        }
+        fn scan_ports(&self, ip: &str, _port_range: Option<&str>) -> Result<Vec<u16>, String> {
+            self.scan_ports_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.ports.get(ip).cloned().unwrap_or(Ok(Vec::new()))
+        }
+        fn identify_services(&self, ip: &str, _ports: &[u16]) -> Vec<(u16, String)> {
+            self.services.get(ip).cloned().unwrap_or_default()
+        }
+        fn detect_os(&self, ip: &str) -> Result<String, String> {
+            self.os
+                .get(ip)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("{}: no OS mocked", ip)))
+        }
+        fn run_nse_scripts(&self, ip: &str, _category: &str) -> Result<Vec<String>, String> {
+            self.nse
+                .get(ip)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("{}: no NSE result mocked", ip)))
+        }
+    }
+
+    fn interp_with_backend(backend: MockBackend) -> Interpreter {
+        Interpreter::with_backend(Box::new(backend))
+    }
+
+    // --- exec_discover ---
+
+    #[test]
+    fn discover_only_adds_hosts_the_backend_reports_up() {
+        let mut i = interp_with_backend(MockBackend::up_hosts(&["10.0.0.1"]));
+        i.target = Some(Cidr::parse("10.0.0.0/30").unwrap());
+        i.exec_discover().unwrap();
+        let ips: Vec<&str> = i.hosts.iter().map(|h| h.ip.as_str()).collect();
+        assert_eq!(ips, vec!["10.0.0.1"]);
+    }
+
+    #[test]
+    fn discover_never_asks_the_backend_about_an_out_of_scope_host() {
+        // The backend would happily report 8.8.8.8 as "up" — the point
+        // of this test is that exec_discover must never even ask,
+        // because 8.8.8.8 is outside authorized_scope.
+        let mut i = interp_with_backend(MockBackend::up_hosts(&["10.0.0.1", "8.8.8.8"]));
+        i.target = Some(Cidr::parse("10.0.0.0/30").unwrap());
+        i.authorized_scope = Some(Cidr::parse("10.0.0.0/30").unwrap());
+        i.exec_discover().unwrap();
+        assert!(!i.hosts.iter().any(|h| h.ip == "8.8.8.8"));
+    }
+
+    // --- exec_scan_ports ---
+
+    #[test]
+    fn scan_ports_records_the_mocked_ports_on_the_right_host() {
+        let mut backend = MockBackend::default();
+        backend.ports.insert("10.0.0.1".to_string(), Ok(vec![22, 80]));
+        backend.ports.insert("10.0.0.2".to_string(), Ok(vec![]));
+        let mut i = interp_with_backend(backend);
+        i.hosts = vec![host("10.0.0.1"), host("10.0.0.2")];
+        i.exec_scan_ports(&ScanOptions::default()).unwrap();
+        let h1 = i.hosts.iter().find(|h| h.ip == "10.0.0.1").unwrap();
+        let h2 = i.hosts.iter().find(|h| h.ip == "10.0.0.2").unwrap();
+        assert_eq!(h1.open_ports, vec![22, 80]);
+        assert_eq!(h2.open_ports, Vec::<u16>::new());
+    }
+
+    #[test]
+    fn scan_ports_propagates_a_backend_error() {
+        let mut backend = MockBackend::default();
+        backend.ports.insert("10.0.0.1".to_string(), Err("probe timed out".to_string()));
+        let mut i = interp_with_backend(backend);
+        i.hosts = vec![host("10.0.0.1")];
+        let err = i.exec_scan_ports(&ScanOptions::default()).unwrap_err();
+        assert!(err.contains("probe timed out"), "error was: {}", err);
+    }
+
+    #[test]
+    fn scan_ports_never_calls_the_backend_for_an_out_of_scope_host() {
+        let backend = MockBackend::default();
+        let calls = backend.scan_ports_calls.clone();
+        let mut i = interp_with_backend(backend);
+        i.hosts = vec![host("8.8.8.8")];
+        i.authorized_scope = Some(Cidr::parse("10.0.0.0/24").unwrap());
+        i.exec_scan_ports(&ScanOptions::default()).unwrap();
+        // The scope check must short-circuit before backend.scan_ports
+        // is ever invoked, not just discard its result afterward.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(i.hosts[0].open_ports, Vec::<u16>::new());
+    }
+
+    // --- exec_identify_services ---
+
+    #[test]
+    fn identify_services_only_probes_hosts_with_open_ports() {
+        let mut backend = MockBackend::default();
+        backend.services.insert("10.0.0.1".to_string(), vec![(22, "ssh".to_string())]);
+        // Mocked even for the host with no open ports, to prove it's
+        // the *interpreter* (not the mock) that skips it.
+        backend.services.insert("10.0.0.2".to_string(), vec![(9999, "should-not-appear".to_string())]);
+        let mut i = interp_with_backend(backend);
+        let mut h1 = host("10.0.0.1");
+        h1.open_ports = vec![22];
+        let h2 = host("10.0.0.2"); // no open ports
+        i.hosts = vec![h1, h2];
+        i.exec_identify_services().unwrap();
+        let h1 = i.hosts.iter().find(|h| h.ip == "10.0.0.1").unwrap();
+        let h2 = i.hosts.iter().find(|h| h.ip == "10.0.0.2").unwrap();
+        assert_eq!(h1.services, vec![(22, "ssh".to_string())]);
+        assert!(h2.services.is_empty());
+    }
+
+    // --- exec_os_detect ---
+
+    #[test]
+    fn os_detect_sets_host_os_on_success() {
+        let mut backend = MockBackend::default();
+        backend.os.insert("10.0.0.1".to_string(), Ok("Linux 5.15".to_string()));
+        let mut i = interp_with_backend(backend);
+        i.hosts = vec![host("10.0.0.1")];
+        i.exec_os_detect().unwrap();
+        assert_eq!(i.hosts[0].os.as_deref(), Some("Linux 5.15"));
+    }
+
+    #[test]
+    fn os_detect_failure_leaves_host_os_none_without_failing_the_statement() {
+        let mut backend = MockBackend::default();
+        backend.os.insert("10.0.0.1".to_string(), Err("unsupported".to_string()));
+        let mut i = interp_with_backend(backend);
+        i.hosts = vec![host("10.0.0.1")];
+        // A per-host OS-detection failure is logged (eprintln), not
+        // propagated as a statement-level error — one host's failure
+        // shouldn't abort a scan of the rest.
+        assert!(i.exec_os_detect().is_ok());
+        assert_eq!(i.hosts[0].os, None);
+    }
+
+    // --- exec_nse_scripts ---
+
+    #[test]
+    fn nse_scripts_appends_findings_to_the_right_host() {
+        let mut backend = MockBackend::default();
+        backend.nse.insert("10.0.0.1".to_string(), Ok(vec!["VULNERABLE: CVE-2021-41773".to_string()]));
+        let mut i = interp_with_backend(backend);
+        let mut h = host("10.0.0.1");
+        h.findings.push("pre-existing finding".to_string());
+        i.hosts = vec![h];
+        i.exec_nse_scripts("vuln").unwrap();
+        assert_eq!(
+            i.hosts[0].findings,
+            vec!["pre-existing finding".to_string(), "VULNERABLE: CVE-2021-41773".to_string()]
+        );
+    }
+
+    #[test]
+    fn nse_scripts_failure_is_logged_not_propagated() {
+        let mut backend = MockBackend::default();
+        backend.nse.insert("10.0.0.1".to_string(), Err("requires nmap".to_string()));
+        let mut i = interp_with_backend(backend);
+        i.hosts = vec![host("10.0.0.1")];
+        assert!(i.exec_nse_scripts("vuln").is_ok());
+        assert!(i.hosts[0].findings.is_empty());
     }
 
     // --- each HostField, present and absent ---

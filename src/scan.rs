@@ -201,42 +201,32 @@ impl ProbeBackend for TcpConnectBackend {
     // TCP-connect equivalent for either.
 }
 
-// ---- Public API — unchanged signatures for existing functions, so
-// interpreter.rs needs no edits for those. Two new functions added for
-// OS detection and NSE scripts. ----
+// ---- Public API ----
 //
-// (A single-host `discover_host` free function used to live here, but
-// nothing outside this module ever called it — `discover_hosts` below
-// is what the interpreter actually uses — so it was dead code and has
-// been removed rather than kept "just in case".)
+// interpreter.rs holds its own `self.backend` (a `Box<dyn ProbeBackend>`,
+// defaulted to `select_backend()`) so interpreter-level tests can inject
+// a mock backend and exercise real scan control flow without touching a
+// network, a process, or nmap. Because of that, every single-host
+// operation (scan_ports, identify_services, detect_os, run_nse_scripts)
+// is called directly as a `ProbeBackend` trait method on
+// `self.backend` from interpreter.rs — there's no reason for a
+// zero-arg free-function wrapper here that just re-selects a backend
+// each call, so the ones that used to live here (mirroring this
+// module's own earlier removal of a dead single-host `discover_host`
+// free function) have been removed as dead code rather than kept
+// "just in case".
+//
+// `discover_hosts_with` below is the one exception: discovery across
+// many hosts is parallelized *inside this module* (not by the caller,
+// the way scan_ports-across-hosts is), so it needs its own backend
+// parameter to stay injectable for the same reason.
 
-pub fn discover_hosts(ips: &[String]) -> Vec<String> {
-    let backend = select_backend();
+pub fn discover_hosts_with(backend: &(dyn ProbeBackend + Sync), ips: &[String]) -> Vec<String> {
     let flags = parallel_map(ips, |ip| backend.discover_host(ip));
     ips.iter()
         .zip(flags)
         .filter_map(|(ip, up)| if up { Some(ip.clone()) } else { None })
         .collect()
-}
-
-pub fn scan_ports(ip: &str, port_range: Option<&str>) -> Result<Vec<u16>, String> {
-    select_backend().scan_ports(ip, port_range)
-}
-
-pub fn identify_services(ip: &str, ports: &[u16]) -> Vec<(u16, String)> {
-    select_backend().identify_services(ip, ports)
-}
-
-/// Best-effort OS fingerprint for `ip`. Err if unsupported by the
-/// selected backend (TCP-connect fallback) or if nmap lacks sufficient
-/// privileges for -O.
-pub fn detect_os(ip: &str) -> Result<String, String> {
-    select_backend().detect_os(ip)
-}
-
-/// Runs nmap's NSE script `category` (e.g. "vuln") against `ip`.
-pub fn run_nse_scripts(ip: &str, category: &str) -> Result<Vec<String>, String> {
-    select_backend().run_nse_scripts(ip, category)
 }
 
 // ---- Shared helpers (unchanged from before) ----
