@@ -374,7 +374,7 @@ fn parse_x509_basic(der: &[u8]) -> Result<X509Info, String> {
 fn find_cn(data: &[u8]) -> Option<String> {
     let pattern = [0x06, 0x03, 0x55, 0x04, 0x03];
     for i in 0..data.len().saturating_sub(pattern.len()) {
-        if &data[i..i + pattern.len()] == pattern {
+        if data[i..i + pattern.len()] == pattern {
             let value_start = i + pattern.len();
             if let Ok((_, content, _)) = read_tlv(data, value_start) {
                 return Some(String::from_utf8_lossy(content).to_string());

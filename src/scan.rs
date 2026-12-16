@@ -88,11 +88,8 @@ impl ProbeBackend for NmapBackend {
 
     fn scan_ports(&self, ip: &str, port_range: Option<&str>) -> Result<Vec<u16>, String> {
         let mut cmd = Command::new("nmap");
-        match port_range {
-            Some(range) => {
-                cmd.arg("-p").arg(range);
-            }
-            None => {}
+        if let Some(range) = port_range {
+            cmd.arg("-p").arg(range);
         }
         let output = cmd
             .arg(ip)
@@ -207,10 +204,11 @@ impl ProbeBackend for TcpConnectBackend {
 // ---- Public API — unchanged signatures for existing functions, so
 // interpreter.rs needs no edits for those. Two new functions added for
 // OS detection and NSE scripts. ----
-
-pub fn discover_host(ip: &str) -> bool {
-    select_backend().discover_host(ip)
-}
+//
+// (A single-host `discover_host` free function used to live here, but
+// nothing outside this module ever called it — `discover_hosts` below
+// is what the interpreter actually uses — so it was dead code and has
+// been removed rather than kept "just in case".)
 
 pub fn discover_hosts(ips: &[String]) -> Vec<String> {
     let backend = select_backend();
@@ -247,7 +245,7 @@ fn tcp_probe(ip: &str, port: u16) -> std::io::Result<()> {
     let addr: SocketAddr = format!("{}:{}", ip, port)
         .to_socket_addrs()?
         .next()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "no address resolved"))?;
+        .ok_or_else(|| std::io::Error::other("no address resolved"))?;
     TcpStream::connect_timeout(&addr, Duration::from_millis(DEFAULT_TIMEOUT_MS))?;
     Ok(())
 }

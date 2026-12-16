@@ -21,6 +21,10 @@ const FALLBACK_RESOLVER: &str = "8.8.8.8";
 pub enum RecordType {
     A,
     Txt,
+    // Parsed/encoded for RFC 1035 completeness but no check uses it yet
+    // (see module doc comment above); silences the otherwise-correct
+    // dead_code lint rather than deleting a deliberately-kept variant.
+    #[allow(dead_code)]
     Ns,
     Ptr,
 }
@@ -217,7 +221,7 @@ fn read_name(buf: &[u8], start: usize) -> Result<(String, usize), String> {
             if !jumped {
                 end_pos = pos + 2;
             }
-            let offset = (((len & 0x3F) as usize) << 8) | buf[pos + 1] as usize;
+            let offset = ((len & 0x3F) << 8) | buf[pos + 1] as usize;
             pos = offset;
             jumped = true;
             continue;

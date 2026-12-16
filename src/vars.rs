@@ -80,3 +80,61 @@ fn parse_set_line(rest: &str) -> Result<(String, String), String> {
         })?;
     Ok((name, value.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substitutes_a_single_variable_and_drops_the_set_line() {
+        let src = "set target_range = \"192.168.1.0/24\"\ntarget $target_range\n";
+        let out = substitute_variables(src).unwrap();
+        assert_eq!(out, "target 192.168.1.0/24");
+    }
+
+    #[test]
+    fn longest_name_wins_so_a_prefix_name_cannot_misfire() {
+        // Without longest-name-first substitution, replacing "$port"
+        // first would corrupt "$port_range" into "8$_range" or similar.
+        let src = "set port = \"22\"\nset port_range = \"1-1024\"\nscan ports { ports $port_range }\ntarget $port\n";
+        let out = substitute_variables(src).unwrap();
+        assert!(out.contains("ports 1-1024"), "output was: {}", out);
+        assert!(out.contains("target 22"), "output was: {}", out);
+    }
+
+    #[test]
+    fn undefined_variable_reference_is_a_clear_error() {
+        let src = "target $nope\n";
+        let err = substitute_variables(src).unwrap_err();
+        assert!(err.contains("undefined variable"), "error was: {}", err);
+        assert!(err.contains("$nope"), "error was: {}", err);
+    }
+
+    #[test]
+    fn set_statement_requires_an_equals_sign() {
+        let err = substitute_variables("set broken_no_equals\n").unwrap_err();
+        assert!(err.contains("invalid 'set' statement"), "error was: {}", err);
+    }
+
+    #[test]
+    fn set_statement_requires_a_quoted_value() {
+        let err = substitute_variables("set x = unquoted\n").unwrap_err();
+        assert!(err.contains("must be a quoted string"), "error was: {}", err);
+    }
+
+    #[test]
+    fn set_statement_rejects_non_alphanumeric_variable_names() {
+        let err = substitute_variables("set bad-name = \"1\"\n").unwrap_err();
+        assert!(err.contains("invalid variable name"), "error was: {}", err);
+    }
+
+    #[test]
+    fn indented_set_lines_are_still_recognized() {
+        // substitute_variables trims leading whitespace before checking
+        // for the "set " prefix, so a `set` inside an indented block
+        // (e.g. within `assessment "name" { ... }`) still works.
+        let src = "    set x = \"5\"\ntarget $x\n";
+        let out = substitute_variables(src).unwrap();
+        assert!(out.contains("target 5"), "output was: {}", out);
+    }
+}

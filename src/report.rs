@@ -84,6 +84,10 @@ pub fn write_json(
             Some(vendor) => out.push_str(&format!("      \"vendor\": \"{}\",\n", json_escape(vendor))),
             None => out.push_str("      \"vendor\": null,\n"),
         }
+        match &host.hostname {
+            Some(hostname) => out.push_str(&format!("      \"hostname\": \"{}\",\n", json_escape(hostname))),
+            None => out.push_str("      \"hostname\": null,\n"),
+        }
         out.push_str("      \"findings\": [\n");
         for (j, line) in host.findings.iter().enumerate() {
             let f = classify_finding(line);
@@ -172,6 +176,9 @@ pub fn write_html(
         }
         if let Some(os) = &host.os {
             out.push_str(&format!("<p><b>OS:</b> {}</p>\n", html_escape(os)));
+        }
+        if let Some(hostname) = &host.hostname {
+            out.push_str(&format!("<p><b>Hostname:</b> {}</p>\n", html_escape(hostname)));
         }
         if let Some(mac) = &host.mac {
             let vendor_str = host.vendor.as_deref().unwrap_or("unknown vendor");
@@ -262,4 +269,48 @@ fn html_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_host() -> Host {
+        Host {
+            ip: "192.168.1.5".to_string(),
+            open_ports: vec![],
+            services: vec![],
+            os: None,
+            findings: vec![],
+            mac: None,
+            vendor: None,
+            hostname: Some("printer.lan".to_string()),
+        }
+    }
+
+    // Regression test: `scan ptr` populated Host.hostname, and the
+    // stdout report printed it, but write_json/write_html silently
+    // dropped it — the README listed this as a known gap. Both
+    // formats must now carry it through.
+    #[test]
+    fn json_report_includes_ptr_hostname() {
+        let dir = std::env::temp_dir().join(format!("omega_report_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("findings.json");
+        let path_str = path.to_str().unwrap().to_string();
+        write_json(&path_str, None, None, &[sample_host()], &[]).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("\"hostname\": \"printer.lan\""), "json was: {}", contents);
+    }
+
+    #[test]
+    fn html_report_includes_ptr_hostname() {
+        let dir = std::env::temp_dir().join(format!("omega_report_test_html_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("findings.html");
+        let path_str = path.to_str().unwrap().to_string();
+        write_html(&path_str, None, None, &[sample_host()], &[]).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("Hostname:</b> printer.lan"), "html was: {}", contents);
+    }
 }

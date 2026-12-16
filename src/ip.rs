@@ -85,3 +85,70 @@ pub fn format_ipv4(ip: u32) -> String {
     let b = ip.to_be_bytes();
     format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ipv4_round_trips_through_format_ipv4() {
+        let ip = parse_ipv4("192.168.1.42").unwrap();
+        assert_eq!(format_ipv4(ip), "192.168.1.42");
+    }
+
+    #[test]
+    fn parse_ipv4_rejects_wrong_octet_count_and_out_of_range_octets() {
+        assert!(parse_ipv4("1.2.3").is_err());
+        assert!(parse_ipv4("1.2.3.4.5").is_err());
+        assert!(parse_ipv4("1.2.3.256").is_err());
+        assert!(parse_ipv4("not.an.ip.addr").is_err());
+    }
+
+    #[test]
+    fn cidr_parse_defaults_to_slash_32_for_a_bare_address() {
+        let c = Cidr::parse("10.0.0.1").unwrap();
+        assert_eq!(c.prefix, 32);
+        assert_eq!(c.hosts(), vec![parse_ipv4("10.0.0.1").unwrap()]);
+    }
+
+    #[test]
+    fn cidr_parse_rejects_prefix_over_32() {
+        assert!(Cidr::parse("10.0.0.0/33").is_err());
+    }
+
+    #[test]
+    fn slash_24_hosts_excludes_network_and_broadcast_addresses() {
+        let c = Cidr::parse("192.168.1.0/24").unwrap();
+        let hosts = c.hosts();
+        // A /24 has 254 usable host addresses (.1 through .254).
+        assert_eq!(hosts.len(), 254);
+        assert_eq!(format_ipv4(hosts[0]), "192.168.1.1");
+        assert_eq!(format_ipv4(*hosts.last().unwrap()), "192.168.1.254");
+        assert!(!hosts.contains(&parse_ipv4("192.168.1.0").unwrap())); // network
+        assert!(!hosts.contains(&parse_ipv4("192.168.1.255").unwrap())); // broadcast
+    }
+
+    #[test]
+    fn slash_31_and_slash_32_yield_just_the_base_address() {
+        let p2p = Cidr::parse("10.0.0.0/31").unwrap();
+        assert_eq!(p2p.hosts(), vec![parse_ipv4("10.0.0.0").unwrap()]);
+        let single = Cidr::parse("10.0.0.5/32").unwrap();
+        assert_eq!(single.hosts(), vec![parse_ipv4("10.0.0.5").unwrap()]);
+    }
+
+    #[test]
+    fn large_ranges_are_capped_at_max_hosts_per_target() {
+        // A /16 would otherwise yield 65,534 host addresses.
+        let c = Cidr::parse("10.0.0.0/16").unwrap();
+        assert_eq!(c.hosts().len(), MAX_HOSTS_PER_TARGET);
+    }
+
+    #[test]
+    fn contains_respects_the_full_prefix_including_slash_0() {
+        let any = Cidr::parse("0.0.0.0/0").unwrap();
+        assert!(any.contains(parse_ipv4("8.8.8.8").unwrap()));
+        let narrow = Cidr::parse("192.168.1.0/24").unwrap();
+        assert!(narrow.contains(parse_ipv4("192.168.1.1").unwrap()));
+        assert!(!narrow.contains(parse_ipv4("192.168.2.1").unwrap()));
+    }
+}
